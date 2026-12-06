@@ -318,6 +318,10 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 #prev { left: 0; }
 #next { right: 0; }
 #next:hover { background: linear-gradient(270deg, rgba(0,0,0,.4), transparent); }
+#prog { display: none; align-items: center; gap: 8px; margin-left: auto; font-size: 13px; color: #aaa; }
+#bar { width: 220px; height: 10px; background: #2a2a2a; border-radius: 999px; overflow: hidden; cursor: pointer; }
+#fill { height: 100%; width: 0; background: linear-gradient(90deg, #2f7d4f, #4fc27f); border-radius: 999px; transition: width .2s; }
+#prog + #info { margin-left: 0; }
 #msg { font-size: 13px; color: #e8b84a; }
 .hint { font-size: 12px; color: #777; }
 </style>
@@ -329,6 +333,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <button id="btnDst">🎯 Zielordner wählen</button>
     <button id="btnJump" disabled>#️⃣ Springe zu …</button>
     <span id="msg"></span>
+    <div id="prog" title="Klicken, um an diese Stelle zu springen"><div id="bar"><div id="fill"></div></div><span id="pct"></span></div>
     <div id="info"></div>
   </header>
   <div id="stage">
@@ -428,12 +433,24 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     show();
   }
   $('btnJump').onclick = jump;
+  $('bar').onclick = e => {        // Klick auf den Balken springt an die Stelle
+    if (!items.length) return;
+    const r = e.currentTarget.getBoundingClientRect();
+    idx = Math.min(items.length - 1, Math.max(0, Math.floor((e.clientX - r.left) / r.width * items.length)));
+    show();
+  };
 
   function refresh() {
     const n = items.filter(i => i.sel).length;
     $('info').textContent = items.length
       ? `${idx + 1} / ${items.length} · ${n} kopiert` + (dstPath ? ' → ' + dstPath.split('/').pop() : '')
       : '';
+    $('prog').style.display = items.length ? 'flex' : 'none';
+    if (items.length) {
+      const pct = (idx + 1) / items.length * 100;
+      $('fill').style.width = pct + '%';
+      $('pct').textContent = (pct < 10 ? pct.toFixed(1) : Math.floor(pct)) + ' %';
+    }
     const on = !!(items[idx] && items[idx].sel);
     $('badge').style.display = on ? 'block' : 'none';
     $('btnSel').textContent = on ? '✗ Abwählen' : '✓ Auswählen';
