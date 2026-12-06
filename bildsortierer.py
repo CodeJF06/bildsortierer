@@ -180,15 +180,47 @@ def _win_set_birth(path, t):
         k.CloseHandle(wintypes.HANDLE(h))
 
 
+def _mac_set_crtime(path, t):
+    """Erstellungsdatum per setattrlist(2) setzen (macOS)."""
+    import ctypes
+
+    class AttrList(ctypes.Structure):
+        _fields_ = [('bitmapcount', ctypes.c_ushort), ('reserved', ctypes.c_uint16),
+                    ('commonattr', ctypes.c_uint32), ('volattr', ctypes.c_uint32),
+                    ('dirattr', ctypes.c_uint32), ('fileattr', ctypes.c_uint32),
+                    ('forkattr', ctypes.c_uint32)]
+
+    class Timespec(ctypes.Structure):
+        _fields_ = [('tv_sec', ctypes.c_long), ('tv_nsec', ctypes.c_long)]
+
+    lib = _mac_lib()
+    lib.setattrlist.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p,
+                                ctypes.c_size_t, ctypes.c_ulong]
+    lib.setattrlist.restype = ctypes.c_int
+    al = AttrList(bitmapcount=5, commonattr=0x00000200)      # ATTR_BIT_MAP_COUNT, ATTR_CMN_CRTIME
+    ts = Timespec(int(t), int((t - int(t)) * 1e9))
+    if lib.setattrlist(os.fsencode(path), ctypes.byref(al), ctypes.byref(ts),
+                       ctypes.sizeof(ts), 0x00000001) != 0:   # FSOPT_NOFOLLOW
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
 def _set_birth(dst, birth, st):
     try:
         if IS_WIN:
             _win_set_birth(dst, birth)
         elif IS_MAC:
-            # macOS zieht das Erstellungsdatum zurück, wenn die mtime früher liegt als es.
-            os.utime(dst, (birth, birth))
-            os.utime(dst, (st.st_atime, st.st_mtime))
-            if abs(os.stat(dst).st_birthtime - birth) > TIME_TOLERANCE:
+            ok = lambda: abs(os.stat(dst).st_birthtime - birth) <= TIME_TOLERANCE
+            # 1. setattrlist(ATTR_CMN_CRTIME): direkt, klappt auch auf exFAT-Platten.
+            try:
+                _mac_set_crtime(dst, birth)
+            except Exception:
+                pass
+            if not ok():
+                # 2. APFS/HFS+ ziehen das Erstellungsdatum zurück, wenn die mtime früher liegt.
+                os.utime(dst, (birth, birth))
+                os.utime(dst, (st.st_atime, st.st_mtime))
+            if not ok():
                 setfile = shutil.which('SetFile')      # Teil der Xcode Command Line Tools
                 if setfile:
                     subprocess.run([setfile, '-d',
