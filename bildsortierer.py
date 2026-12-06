@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ class State:
     src = None
     files = []
     copied = {}      # index -> Zielpfad (nur was dieses Programm selbst kopiert hat)
+    gen = 0          # wird bei jedem neuen Ordner hochgezählt (für Vorschau-URLs im Browser-Cache)
 
 
 S = State()
@@ -270,6 +272,118 @@ def pick_folder(title):
         raise RuntimeError('kein Dialog')
 
 
+# ---------------------------------------------------------------- Vorschaubilder
+
+THUMB_DIR = None
+_sips_slots = threading.Semaphore(3)   # nicht zu viele sips-Prozesse gleichzeitig
+
+
+def _thumb_from_tiff(t):
+    """Eingebettetes Vorschaubild (IFD1) aus einem EXIF-TIFF-Block holen, samt Ausrichtung."""
+    e = {b'II': 'little', b'MM': 'big'}.get(t[:2])
+    if not e or len(t) < 8:
+        return None
+
+    def u16(o):
+        if o + 2 > len(t):
+            raise ValueError
+        return int.from_bytes(t[o:o + 2], e)
+
+    def u32(o):
+        if o + 4 > len(t):
+            raise ValueError
+        return int.from_bytes(t[o:o + 4], e)
+
+    def entries(off):
+        for k in range(u16(off)):
+            b = off + 2 + 12 * k
+            yield u16(b), b + 8
+
+    ifd0 = u32(4)
+    orientation = 1
+    for tag, vo in entries(ifd0):
+        if tag == 0x0112:
+            orientation = u16(vo)
+    ifd1 = u32(ifd0 + 2 + 12 * u16(ifd0))
+    if not ifd1:
+        return None
+    off = ln = None
+    for tag, vo in entries(ifd1):
+        if tag == 0x0201:
+            off = u32(vo)
+        elif tag == 0x0202:
+            ln = u32(vo)
+    if off and ln and off + ln <= len(t) and t[off:off + 2] == b'\xff\xd8':
+        return t[off:off + ln], orientation
+    return None
+
+
+def exif_thumb(path):
+    """Das kleine Vorschaubild, das Kameras und Handys in JPEGs mitspeichern (oder None)."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(256 * 1024)
+        if head[:2] != b'\xff\xd8':
+            return None
+        pos = 2
+        while pos + 4 <= len(head) and head[pos] == 0xFF:
+            marker = head[pos + 1]
+            if marker in (0xD9, 0xDA):          # Bildende / Bilddaten beginnen
+                return None
+            seglen = int.from_bytes(head[pos + 2:pos + 4], 'big')
+            if marker == 0xE1 and head[pos + 4:pos + 10] == b'Exif\0\0':
+                found = _thumb_from_tiff(head[pos + 10:pos + 2 + seglen])
+                if not found:
+                    return None
+                data, orientation = found
+                if orientation != 1:              # Ausrichtung mitgeben, sonst steht das Vorschaubild quer
+                    tiff = (b'II*\x00' + struct.pack('<I', 8) + struct.pack('<H', 1)
+                            + struct.pack('<HHIHH', 0x0112, 3, 1, orientation, 0) + struct.pack('<I', 0))
+                    app1 = b'\xff\xe1' + struct.pack('>H', 2 + 6 + len(tiff)) + b'Exif\0\0' + tiff
+                    data = data[:2] + app1 + data[2:]
+                return data
+            pos += 2 + seglen
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def sips_thumb(path, idx):
+    """macOS: Vorschaubild mit dem eingebauten sips erzeugen (kann auch HEIC)."""
+    global THUMB_DIR
+    if not IS_MAC or not shutil.which('sips'):
+        return None
+    if THUMB_DIR is None:
+        THUMB_DIR = tempfile.mkdtemp(prefix='bildsortierer-')
+    out = os.path.join(THUMB_DIR, f'{S.gen}-{idx}.jpg')
+    if not os.path.exists(out):
+        with _sips_slots:
+            subprocess.run(['sips', '-Z', '320', '-s', 'format', 'jpeg', path, '--out', out],
+                           capture_output=True, check=False)
+    try:
+        with open(out, 'rb') as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def already_in_dst(dst_dir):
+    """Indizes der Dateien, die mit gleichem Namen und gleicher Größe schon im Ziel liegen."""
+    try:
+        there = set(os.listdir(dst_dir))
+    except OSError:
+        return []
+    found = []
+    for i, name in enumerate(S.files):
+        if name in there:
+            try:
+                if os.path.getsize(os.path.join(dst_dir, name)) == os.path.getsize(os.path.join(S.src, name)):
+                    found.append(i)
+            except OSError:
+                pass
+    return found
+
+
 # ---------------------------------------------------------------- Fortschritt merken
 
 def load_progress():
@@ -345,8 +459,31 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif path.startswith('/media/'):
             self._media(path[7:])
+        elif path.startswith('/thumb/'):
+            self._thumb(path[7:])
         else:
             self.send_error(404)
+
+    def _thumb(self, rest):
+        try:
+            gen, idx = (int(x) for x in rest.split('/'))
+            if gen != S.gen:
+                raise ValueError
+            full = os.path.join(S.src, S.files[idx])
+        except (ValueError, IndexError, TypeError):
+            return self.send_error(404)
+        data = exif_thumb(full) or sips_thumb(full, idx)
+        if data is None:
+            return self._media(str(idx))          # kein Vorschaubild: Original, der Browser verkleinert
+        self.send_response(200)
+        self.send_header('Content-Type', 'image/jpeg')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'private, max-age=86400')
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _media(self, idx):
         try:
@@ -413,7 +550,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isdir(folder):
                     return self._json({'error': 'Ordner nicht gefunden: ' + folder})
                 S.src, S.files, S.copied = folder, list_media(folder), {}
+                S.gen += 1
                 return self._json({
+                    'gen': S.gen,
                     'files': [{'name': f, 'video': os.path.splitext(f)[1].lower() in VIDEO}
                               for f in S.files],
                     'resume': resume_info(folder, S.files)})
@@ -431,6 +570,9 @@ class Handler(BaseHTTPRequestHandler):
                 src = os.path.join(S.src, S.files[i])
                 if os.path.dirname(os.path.abspath(src)) == dst_dir:
                     return self._json({'error': 'Quelle und Ziel sind derselbe Ordner'})
+                same = os.path.join(dst_dir, S.files[i])
+                if os.path.isfile(same) and os.path.getsize(same) == os.path.getsize(src):
+                    return self._json({'name': S.files[i], 'problems': [], 'existing': True})
                 name = unique_name(dst_dir, S.files[i])
                 target = os.path.join(dst_dir, name)
                 problems = copy_preserve(src, target)
@@ -441,6 +583,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isdir(dst_dir):
                     return self._json({'error': 'Zielordner nicht gefunden: ' + dst_dir})
                 return self._json({'problems': check_destination(dst_dir)})
+            if route == '/api/earlier':
+                dst_dir = os.path.abspath(os.path.expanduser(str(data.get('dst', ''))))
+                return self._json({'indices': already_in_dst(dst_dir) if S.src else []})
             if route == '/api/undo':
                 i = int(data['i'])
                 target = S.copied.pop(i, None)
@@ -489,6 +634,25 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 #prog { display: none; align-items: center; gap: 8px; font-size: 13px; color: #aaa; }
 #bar { width: 220px; height: 10px; background: #2a2a2a; border-radius: 999px; overflow: hidden; cursor: pointer; }
 #fill { height: 100%; width: 0; background: linear-gradient(90deg, #2f7d4f, #4fc27f); border-radius: 999px; transition: width .2s; }
+#badge.prev { background: #2d5f8a; }
+#grid { position: fixed; inset: 0; background: #111; z-index: 5; display: none; flex-direction: column; }
+#gridHead { display: flex; gap: 10px; align-items: center; padding: 8px 12px; background: #1b1b1b; border-bottom: 1px solid #2a2a2a; flex-wrap: wrap; }
+#gridHead .title { font-weight: 600; font-size: 16px; }
+#gridHead .count { color: #aaa; font-size: 14px; }
+#gridHead .sp { flex: 1; }
+#gridHead button.act { background: #2f7d4f; border-color: #3b9b63; }
+#gridScroll { flex: 1; overflow-y: auto; position: relative; }
+#gridInner { position: relative; }
+.cell { position: absolute; border-radius: 8px; overflow: hidden; background: #1e1e1e; cursor: pointer; border: 3px solid transparent; }
+.cell img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cell .vid { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-size: 34px; color: #888; }
+.cell .num { position: absolute; left: 4px; bottom: 4px; font-size: 12px; background: rgba(0,0,0,.65); padding: 1px 6px; border-radius: 5px; }
+.cell .chk { position: absolute; right: 4px; top: 4px; font-size: 13px; background: #2f7d4f; padding: 1px 7px; border-radius: 999px; }
+.cell.prev .chk { background: #2d5f8a; }
+.cell.sel, .cell.prev { border-color: #3b9b63; }
+.cell.prev { border-color: #3d7fb5; }
+.cell.cur { outline: 3px solid #e8b84a; outline-offset: 1px; }
+.cell:hover { filter: brightness(1.15); }
 #metaWarn { display: none; background: #b3261e; color: #fff; border: 0; font-weight: 600; font-size: 14px; padding: 6px 12px; }
 #metaWarn:hover { background: #c8352c; }
 #overlay { position: fixed; inset: 0; background: rgba(0,0,0,.75); display: none; align-items: center; justify-content: center; z-index: 10; padding: 20px; }
@@ -510,6 +674,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <button id="btnSrc">📂 Quellordner laden</button>
     <button id="btnDst">🎯 Zielordner wählen</button>
     <button id="btnJump" disabled>#️⃣ Springe zu …</button>
+    <button id="btnGrid" disabled>▦ Übersicht</button>
     <button id="metaWarn" title="Klicken für Details">⚠️ Metadaten unvollständig</button>
     <span id="msg"></span>
     <div id="right">
@@ -519,7 +684,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   </header>
   <div id="stage">
     <div id="empty">Lade einen Ordner, um loszulegen.<br>
-      <span class="hint">Pfeiltasten ← → blättern · Leertaste / Enter wählt aus (nochmal drücken = wieder abwählen) · G springt zu Nummer<br>
+      <span class="hint">Pfeiltasten ← → blättern · Leertaste / Enter wählt aus (nochmal drücken = wieder abwählen) · G springt zu Nummer · Ü öffnet die Übersicht<br>
       Die Position wird automatisch gemerkt – beim nächsten Laden desselben Ordners geht es dort weiter.</span></div>
     <button class="nav" id="prev" title="Zurück">‹</button>
     <button class="nav" id="next" title="Weiter">›</button>
@@ -531,6 +696,19 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <button id="btnSel" class="primary" disabled>✓ Auswählen</button>
     <button id="btnNext">Weiter →</button>
   </footer>
+</div>
+
+<div id="grid">
+  <div id="gridHead">
+    <span class="title">▦ Übersicht</span>
+    <span class="count" id="gridCount"></span>
+    <span class="sp"></span>
+    <button id="fAll" class="act">Alle</button>
+    <button id="fSel">Nur ausgewählte</button>
+    <button id="fOpen">Nur nicht ausgewählte</button>
+    <button id="gridClose">✕ Schließen (Esc)</button>
+  </div>
+  <div id="gridScroll"><div id="gridInner"></div></div>
 </div>
 
 <div id="overlay" role="alertdialog" aria-modal="true">
@@ -553,7 +731,8 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {})
   }).then(r => r.json());
 
-  let items = [], idx = 0, srcPath = null, dstPath = null;
+  let items = [], idx = 0, srcPath = null, dstPath = null, gen = 0;
+  const isSel = it => it.sel || it.prev;   // in dieser Sitzung kopiert oder schon von früher im Ziel
 
   // Nach einem Dialog (confirm/prompt) kurz alle Tasten ignorieren: sonst landet das
   // Enter, mit dem der Dialog bestätigt wurde, auf der Seite und kopiert das Bild.
@@ -624,10 +803,22 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
       accept(c.problems);
     }
     dstPath = p;
-    say('Ziel: ' + p + (c.problems.length ? '' : ' ✓ Metadaten werden vollständig übernommen'));
+    const n = await markEarlier();
+    say('Ziel: ' + p + (c.problems.length ? '' : ' ✓ Metadaten werden vollständig übernommen') +
+        (n ? ` · ${n} Bilder liegen schon dort` : ''));
     savePos();
     refresh();
     return true;
+  }
+
+  // Bilder, die (z. B. von einer früheren Sitzung) schon im Ziel liegen, als ausgewählt markieren
+  async function markEarlier() {
+    if (!items.length || !dstPath) return 0;
+    const r = await api('/api/earlier', { dst: dstPath });
+    items.forEach(it => { it.prev = false; });
+    (r.indices || []).forEach(i => { if (items[i] && !items[i].sel) items[i].prev = true; });
+    refresh();
+    return (r.indices || []).length;
   }
 
   async function pickPath(kind) {
@@ -644,8 +835,10 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     const r = await api('/api/load', { path: p });
     if (r.error) { say(r.error); return; }
     srcPath = p;
-    items = r.files.map(f => ({ ...f, sel: false }));
+    items = r.files.map(f => ({ ...f, sel: false, prev: false }));
+    gen = r.gen;
     idx = 0;
+    if (dstPath) await markEarlier();
     say(items.length ? '' : 'Keine Bilder oder Videos im Ordner gefunden.');
     const res = r.resume;
     if (res && res.idx > 0 && sure(`Beim letzten Mal warst du bei Bild ${res.idx + 1} von ${items.length}.\nDort weitermachen?`)) {
@@ -668,7 +861,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     const stage = $('stage');
     stage.querySelectorAll('img,video').forEach(n => n.remove());
     $('empty').style.display = items.length ? 'none' : '';
-    $('btnSel').disabled = $('btnJump').disabled = !items.length;
+    $('btnSel').disabled = $('btnJump').disabled = $('btnGrid').disabled = !items.length;
     if (!items.length) { $('badge').style.display = 'none'; $('name').textContent = ''; refresh(); return; }
     const it = items[idx];
     const el = document.createElement(it.video ? 'video' : 'img');
@@ -707,7 +900,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   };
 
   function refresh() {
-    const n = items.filter(i => i.sel).length;
+    const n = items.filter(isSel).length;
     $('info').textContent = items.length
       ? `${idx + 1} / ${items.length} · ${n} kopiert` + (dstPath ? ' → ' + dstPath.split('/').pop() : '')
       : '';
@@ -717,9 +910,11 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
       $('fill').style.width = pct + '%';
       $('pct').textContent = (pct < 10 ? pct.toFixed(1) : Math.floor(pct)) + ' %';
     }
-    const on = !!(items[idx] && items[idx].sel);
-    $('badge').style.display = on ? 'block' : 'none';
-    $('btnSel').textContent = on ? '✗ Abwählen' : '✓ Auswählen';
+    const it = items[idx], on = !!(it && it.sel), prev = !!(it && it.prev && !it.sel);
+    $('badge').style.display = on || prev ? 'block' : 'none';
+    $('badge').textContent = prev ? '✓ schon im Ziel' : '✓ kopiert';
+    $('badge').classList.toggle('prev', prev);
+    $('btnSel').textContent = on ? '✗ Abwählen' : prev ? '✓ Schon im Ziel' : '✓ Auswählen';
     $('btnSel').classList.toggle('on', on);
   }
 
@@ -736,10 +931,20 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 
   async function toggleNow() {
     const i = idx, it = items[i];
+    if (it.prev && !it.sel) {
+      say('Dieses Bild liegt schon im Zielordner (von einem früheren Durchgang). Zum Entfernen bitte dort im Finder löschen.');
+      return;
+    }
     if (!it.sel) {
       if (!dstPath) { say('Bitte zuerst einen Zielordner wählen.'); return; }
       const r = await api('/api/copy', { i, dst: dstPath });
       if (r.error) { say('Fehler: ' + r.error); return; }
+      if (r.existing) {
+        it.prev = true;
+        say('Liegt schon im Zielordner: ' + r.name + ' – nicht noch einmal kopiert.');
+        refresh();
+        return;
+      }
       it.sel = true;
       refresh();
       const fresh = r.problems.filter(c => !accepted.has(c));
@@ -766,8 +971,107 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   }
   $('btnSel').onclick = toggle;
 
+  // ---- Übersicht (zeichnet nur die sichtbaren Zeilen, damit auch 13 000 Bilder flüssig laufen)
+  const CELL = 168, GAP = 8;
+  let gridOpen = false, filter = 'all', view = [];
+  const scroller = $('gridScroll'), inner = $('gridInner');
+
+  function gridLayout() {
+    const w = scroller.clientWidth - GAP;
+    const cols = Math.max(1, Math.floor(w / (CELL + GAP)));
+    const size = Math.floor(w / cols) - GAP;
+    return { cols, size, row: size + GAP };
+  }
+
+  function openGrid() {
+    if (!items.length) return;
+    gridOpen = true;
+    $('grid').style.display = 'flex';
+    setFilter(filter, true);
+  }
+
+  function closeGrid() {
+    gridOpen = false;
+    $('grid').style.display = 'none';
+    inner.innerHTML = '';
+  }
+
+  function setFilter(f, scrollToCurrent) {
+    filter = f;
+    view = items.map((it, i) => i).filter(i =>
+      f === 'all' || (f === 'sel' ? isSel(items[i]) : !isSel(items[i])));
+    ['fAll', 'fSel', 'fOpen'].forEach(id => $(id).classList.toggle('act', id === { all: 'fAll', sel: 'fSel', open: 'fOpen' }[f]));
+    const n = items.filter(isSel).length;
+    $('gridCount').textContent = `${items.length} Bilder · ${n} ausgewählt` + (f === 'all' ? '' : ` · ${view.length} angezeigt`);
+    const L = gridLayout();
+    inner.style.height = Math.ceil(view.length / L.cols) * L.row + GAP + 'px';
+    if (scrollToCurrent) {
+      let pos = view.indexOf(idx);
+      if (pos < 0) pos = view.findIndex(i => i > idx);
+      scroller.scrollTop = pos < 0 ? 0 : Math.max(0, Math.floor(pos / L.cols) * L.row - scroller.clientHeight / 2 + L.row / 2);
+    } else {
+      scroller.scrollTop = 0;
+    }
+    inner.innerHTML = '';
+    drawGrid();
+  }
+
+  function drawGrid() {
+    if (!gridOpen) return;
+    const L = gridLayout();
+    inner.style.height = Math.ceil(view.length / L.cols) * L.row + GAP + 'px';
+    const first = Math.max(0, Math.floor(scroller.scrollTop / L.row) - 2);
+    const last = Math.min(Math.ceil(view.length / L.cols), Math.ceil((scroller.scrollTop + scroller.clientHeight) / L.row) + 2);
+    const keep = new Set();
+    for (let r = first; r < last; r++) {
+      for (let c = 0; c < L.cols; c++) {
+        const p = r * L.cols + c;
+        if (p >= view.length) break;
+        const i = view[p], it = items[i], key = 'c' + i;
+        keep.add(key);
+        let el = inner.querySelector('[data-k="' + key + '"]');
+        if (!el) {
+          el = document.createElement('div');
+          el.className = 'cell';
+          el.dataset.k = key;
+          el.innerHTML = (it.video ? '<div class="vid">🎬</div>'
+                                   : `<img loading="lazy" decoding="async" src="/thumb/${gen}/${i}?t=${T}" alt="">`) +
+                         `<span class="num">${i + 1}</span><span class="chk">✓</span>`;
+          el.title = it.name;
+          el.onclick = () => { idx = i; closeGrid(); show(); };
+          inner.appendChild(el);
+        }
+        el.style.cssText = `left:${GAP + c * L.row}px;top:${GAP + r * L.row}px;width:${L.size}px;height:${L.size}px`;
+        el.classList.toggle('sel', !!it.sel);
+        el.classList.toggle('prev', !!(it.prev && !it.sel));
+        el.classList.toggle('cur', i === idx);
+        el.querySelector('.chk').style.display = isSel(it) ? '' : 'none';
+      }
+    }
+    inner.querySelectorAll('.cell').forEach(el => { if (!keep.has(el.dataset.k)) el.remove(); });
+  }
+
+  let drawPending = false;
+  const scheduleDraw = () => {
+    if (drawPending) return;
+    drawPending = true;
+    requestAnimationFrame(() => { drawPending = false; drawGrid(); });
+  };
+  scroller.addEventListener('scroll', scheduleDraw);
+  addEventListener('resize', () => { if (gridOpen) { inner.innerHTML = ''; drawGrid(); } });
+  $('btnGrid').onclick = openGrid;
+  $('gridClose').onclick = closeGrid;
+  $('fAll').onclick = () => setFilter('all');
+  $('fSel').onclick = () => setFilter('sel');
+  $('fOpen').onclick = () => setFilter('open');
+
   addEventListener('keydown', e => {
     if (overlayOpen || Date.now() < keysBlockedUntil) { e.preventDefault(); return; }
+    if (gridOpen) {
+      if (e.key === 'Escape' || e.key === 'ü' || e.key === 'Ü' || e.key === 'u' || e.key === 'U') { closeGrid(); e.preventDefault(); }
+      return;
+    }
+    if (e.key === 'ü' || e.key === 'Ü' || e.key === 'u' || e.key === 'U') { openGrid(); e.preventDefault(); return; }
     if (e.key === 'ArrowLeft') { go(-1); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { go(1); e.preventDefault(); }
     else if (e.key === ' ' || e.key === 'Enter') { if (!e.repeat) toggle(); e.preventDefault(); }  // gedrückt halten = nur einmal
@@ -886,6 +1190,9 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print('\nBeendet.')
+    finally:
+        if THUMB_DIR:
+            shutil.rmtree(THUMB_DIR, ignore_errors=True)
 
 
 if __name__ == '__main__':
