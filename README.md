@@ -12,6 +12,8 @@ Die Oberfläche öffnet sich im Browser. Es wird nur die Python-Standardbiblioth
 
 **Tasten:** ← → blättern · Leertaste/Enter auswählen bzw. wieder abwählen (entfernt die Kopie) · G = springe zu Nummer · Ü (oder U) = Übersicht · Doppelklick / Mausrad = Zoom, 0 = zurück
 
+**Unterordner:** Liegen im gewählten Ordner auch Unterordner mit Bildern, fragt das Programm, ob sie mit einbezogen werden sollen. Unten links steht dann der Ordner vor dem Dateinamen. Kopiert wird alles direkt in den Zielordner; gleiche Namen aus verschiedenen Ordnern werden zu „IMG_1 (1).jpg“. Versteckte Ordner, die Fotos-Mediathek und ein Zielordner innerhalb der Quelle werden übersprungen. Die Position wird für „mit“ und „ohne Unterordner“ getrennt gemerkt.
+
 **Weitermachen:** Die Position wird pro Quellordner in `~/.bildsortierer.json` gemerkt. Lädt man denselben Ordner wieder, fragt das Programm, ob es dort weitergehen soll (Zielordner inklusive).
 
 **Metadaten-Prüfung:** Aufnahmedatum, Kamera, Blende, GPS usw. (EXIF) stecken in der Bilddatei selbst. Jede Kopie wird Byte für Byte mit dem Original verglichen – nur wenn sie beschädigt ist, erscheint ein großes Warnfenster. Datei-Datum und Finder-Tags werden ebenfalls mitkopiert; speichert ein Zielordner sie nicht (z. B. FAT32/exFAT-Stick), gibt es oben nur einen dezenten Hinweis. Unter Linux kann das Erstellungsdatum grundsätzlich nicht gesetzt werden.

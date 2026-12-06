@@ -38,7 +38,8 @@ _state_lock = threading.Lock()
 
 class State:
     src = None
-    files = []
+    sub = False      # Unterordner einbezogen?
+    files = []       # relative Pfade mit '/' (z. B. 'Urlaub/IMG_1.jpg')
     copied = {}      # index -> Zielpfad (nur was dieses Programm selbst kopiert hat)
     gen = 0          # wird bei jedem neuen Ordner hochgezählt (für Vorschau-URLs im Browser-Cache)
 
@@ -52,12 +53,48 @@ def natural_key(name):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r'(\d+)', name)]
 
 
-def list_media(folder):
-    names = [n for n in os.listdir(folder)
-             if os.path.isfile(os.path.join(folder, n))
-             and not n.startswith('.')
-             and os.path.splitext(n)[1].lower() in EXT]
-    return sorted(names, key=natural_key)
+def _is_media(name):
+    return not name.startswith('.') and os.path.splitext(name)[1].lower() in EXT
+
+
+# Mac-Pakete, die zwar Ordner sind, aber nicht durchsucht werden sollen (Fotos-Mediathek enthält Duplikate)
+SKIP_DIR_EXT = {'.photoslibrary', '.photolibrary', '.aplibrary', '.migratedphotolibrary', '.app'}
+
+
+def list_media(folder, sub=False, exclude=()):
+    """Bilder/Videos im Ordner, mit sub=True auch in allen Unterordnern (als relative Pfade mit '/')."""
+    if not sub:
+        names = [n for n in os.listdir(folder)
+                 if _is_media(n) and os.path.isfile(os.path.join(folder, n))]
+        return sorted(names, key=natural_key)
+    skip = {os.path.realpath(e) for e in exclude if e}
+    out = []
+    for dirpath, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith('.')
+                   and os.path.splitext(d)[1].lower() not in SKIP_DIR_EXT
+                   and os.path.realpath(os.path.join(dirpath, d)) not in skip]
+        rel = os.path.relpath(dirpath, folder)
+        rel = '' if rel == '.' else rel.replace(os.sep, '/') + '/'
+        out += [rel + n for n in files if _is_media(n)]
+    # erst nach Ordner, dann nach Datei; Dateien direkt im Ordner zuerst
+    return sorted(out, key=lambda r: ([natural_key(p) for p in r.split('/')[:-1]], natural_key(r.split('/')[-1])))
+
+
+def count_sub_media(folder, exclude=()):
+    """Wie viele Bilder/Videos liegen in Unterordnern? (für die Nachfrage beim Laden)"""
+    try:
+        return len(list_media(folder, True, exclude)) - len(list_media(folder))
+    except OSError:
+        return 0
+
+
+def progress_key(src, sub):
+    return src + ('  [mit Unterordnern]' if sub else '')
+
+
+def inside(child, parent):
+    c, p = os.path.realpath(child), os.path.realpath(parent)
+    return c != p and c.startswith(p.rstrip(os.sep) + os.sep)
 
 
 def unique_name(folder, name):
@@ -511,9 +548,10 @@ def already_in_dst(dst_dir):
         return []
     found = []
     for i, name in enumerate(S.files):
-        if name in there:
+        base = os.path.basename(name)
+        if base in there:
             try:
-                if os.path.getsize(os.path.join(dst_dir, name)) == os.path.getsize(os.path.join(S.src, name)):
+                if os.path.getsize(os.path.join(dst_dir, base)) == os.path.getsize(os.path.join(S.src, name)):
                     found.append(i)
             except OSError:
                 pass
@@ -685,18 +723,28 @@ class Handler(BaseHTTPRequestHandler):
                 folder = os.path.abspath(os.path.expanduser(str(data.get('path', ''))))
                 if not os.path.isdir(folder):
                     return self._json({'error': 'Ordner nicht gefunden: ' + folder})
-                S.src, S.files, S.copied = folder, list_media(folder), {}
+                sub = bool(data.get('sub'))
+                key = progress_key(folder, sub)
+                saved = [load_progress().get('folders', {}).get(k) for k in (key, progress_key(folder, True))]
+                exclude = [data.get('dst')] + [e.get('dst') for e in saved if isinstance(e, dict)]
+                files = list_media(folder, sub, exclude)
+                # Gleicher Ordner neu geladen: eigene Kopien (fürs Abwählen) über den Namen mitnehmen
+                old = {S.files[i]: t for i, t in S.copied.items()} if folder == S.src else {}
+                pos = {f: i for i, f in enumerate(files)}
+                S.src, S.sub, S.files = folder, sub, files
+                S.copied = {pos[f]: t for f, t in old.items() if f in pos}
                 S.gen += 1
                 return self._json({
                     'gen': S.gen,
                     'files': [{'name': f, 'video': os.path.splitext(f)[1].lower() in VIDEO}
                               for f in S.files],
-                    'resume': resume_info(folder, S.files)})
+                    'subcount': 0 if sub else count_sub_media(folder, exclude),
+                    'resume': resume_info(key, S.files)})
             if route == '/api/pos':
                 i = int(data['i'])
                 if S.src and 0 <= i < len(S.files):
                     dst = data.get('dst')
-                    save_progress(S.src, i, S.files[i], str(dst) if dst else None)
+                    save_progress(progress_key(S.src, S.sub), i, S.files[i], str(dst) if dst else None)
                 return self._json({'ok': True})
             if route == '/api/copy':
                 i = int(data['i'])
@@ -706,10 +754,11 @@ class Handler(BaseHTTPRequestHandler):
                 src = os.path.join(S.src, S.files[i])
                 if os.path.dirname(os.path.abspath(src)) == dst_dir:
                     return self._json({'error': 'Quelle und Ziel sind derselbe Ordner'})
-                same = os.path.join(dst_dir, S.files[i])
+                base = os.path.basename(S.files[i])          # alles landet direkt im Zielordner
+                same = os.path.join(dst_dir, base)
                 if os.path.isfile(same) and os.path.getsize(same) == os.path.getsize(src):
-                    return self._json({'name': S.files[i], 'problems': [], 'existing': True})
-                name = unique_name(dst_dir, S.files[i])
+                    return self._json({'name': base, 'problems': [], 'existing': True})
+                name = unique_name(dst_dir, base)
                 target = os.path.join(dst_dir, name)
                 problems = copy_preserve(src, target)
                 S.copied[i] = target
@@ -718,7 +767,8 @@ class Handler(BaseHTTPRequestHandler):
                 dst_dir = os.path.abspath(os.path.expanduser(str(data.get('dst', ''))))
                 if not os.path.isdir(dst_dir):
                     return self._json({'error': 'Zielordner nicht gefunden: ' + dst_dir})
-                return self._json({'problems': check_destination(dst_dir)})
+                return self._json({'problems': check_destination(dst_dir),
+                                   'inside': bool(S.src and S.sub and inside(dst_dir, S.src))})
             if route == '/api/info':
                 i = int(data['i'])
                 return self._json({'i': i, 'exif': exif_info(os.path.join(S.src, S.files[i]))})
@@ -883,7 +933,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {})
   }).then(r => r.json());
 
-  let items = [], idx = 0, srcPath = null, dstPath = null, gen = 0;
+  let items = [], idx = 0, srcPath = null, srcSub = false, dstPath = null, gen = 0;
   const isSel = it => it.sel || it.prev;   // in dieser Sitzung kopiert oder schon von früher im Ziel
 
   // Nach einem Dialog (confirm/prompt) kurz alle Tasten ignorieren: sonst landet das
@@ -960,9 +1010,22 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     }
     noteSoft(c.problems);
     dstPath = p;
+    if (c.inside) {
+      // Zielordner liegt im Quellordner: neu laden, damit die Kopien nicht selbst in der Liste auftauchen
+      const keep = items[idx] && items[idx].name;
+      const sel = new Set(items.filter(it => it.sel).map(it => it.name));
+      const r = await api('/api/load', { path: srcPath, sub: true, dst: p });
+      if (!r.error) {
+        applyLoad(r);
+        items.forEach(it => { if (sel.has(it.name)) it.sel = true; });
+        const k = items.findIndex(it => it.name === keep);
+        if (k >= 0) idx = k;
+        show();
+      }
+    }
     const n = await markEarlier();
     say('Ziel: ' + p +
-        (n ? ` · ${n} Bilder liegen schon dort` : ''));
+        (n ? ` · ${n} ${n === 1 ? 'Bild liegt' : 'Bilder liegen'} schon dort` : ''));
     savePos();
     refresh();
     return true;
@@ -989,14 +1052,18 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   $('btnSrc').onclick = async () => {
     const p = await pickPath('src');
     if (!p) return;
-    const r = await api('/api/load', { path: p });
+    let r = await api('/api/load', { path: p, dst: dstPath });
     if (r.error) { say(r.error); return; }
+    srcSub = false;
+    if (r.subcount > 0 && sure(`In Unterordnern liegen noch ${r.subcount} weitere Bilder/Videos` +
+                               (r.files.length ? ` (direkt im Ordner: ${r.files.length}).` : '.') +
+                               '\n\nUnterordner mit einbeziehen?')) {
+      r = await api('/api/load', { path: p, sub: true, dst: dstPath });
+      if (r.error) { say(r.error); return; }
+      srcSub = true;
+    }
     srcPath = p;
-    items = r.files.map(f => ({ ...f, sel: false, prev: false }));
-    gen = r.gen;
-    idx = 0;
-    if (dstPath) await markEarlier();
-    say(items.length ? '' : 'Keine Bilder oder Videos im Ordner gefunden.');
+    applyLoad(r);
     const res = r.resume;
     if (res && res.idx > 0 && sure(`Beim letzten Mal warst du bei Bild ${res.idx + 1} von ${items.length}.\nDort weitermachen?`)) {
       idx = res.idx;
@@ -1006,6 +1073,15 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     }
     show();
   };
+
+  function applyLoad(r) {
+    items = r.files.map(f => ({ ...f, sel: false, prev: false }));
+    gen = r.gen;
+    idx = 0;
+    if (dstPath) markEarlier();
+    say(items.length ? (srcSub ? 'Mit Unterordnern geladen.' : '')
+                     : 'Keine Bilder oder Videos im Ordner gefunden.');
+  }
 
   $('btnDst').onclick = async () => {
     for (;;) {                     // so lange fragen, bis ein Ordner passt oder abgebrochen wird
