@@ -4,7 +4,9 @@
 Start:  python3 bildsortierer.py
 Die Oberfläche öffnet sich im Browser (Chrome, Firefox, Safari ...).
 Kopiert wird durch dieses Skript, dadurch bleiben Datums- und Datei-Metadaten
-(Änderungsdatum, auf dem Mac auch Erstellungsdatum und erweiterte Attribute) erhalten.
+(Änderungsdatum, Erstellungsdatum, erweiterte Attribute wie Finder-Tags) erhalten.
+Jede Kopie wird danach mit dem Original verglichen; fehlt etwas, warnt die Oberfläche
+deutlich. Das Aufnahmedatum (EXIF) steckt in der Bilddatei selbst und bleibt immer erhalten.
 Nur Python-Standardbibliothek, keine Installation nötig.
 """
 import json
@@ -15,6 +17,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -26,6 +29,8 @@ EXT = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.svg', '.heic
 VIDEO = {'.mp4', '.mov', '.m4v', '.webm', '.mkv', '.ogv'}
 
 TOKEN = ''
+IS_MAC = sys.platform == 'darwin'
+IS_WIN = os.name == 'nt'
 STATE_FILE = os.path.expanduser('~/.bildsortierer.json')
 _state_lock = threading.Lock()
 
@@ -62,26 +67,183 @@ def unique_name(folder, name):
     return n
 
 
-def copy_preserve(src, dst):
-    """Kopiert Datei samt Metadaten. Gibt True zurück, wenn auch das Erstellungsdatum stimmt."""
-    shutil.copy2(src, dst)            # Inhalt, Änderungsdatum, Rechte, xattrs (macOS)
-    st = os.stat(src)
-    birth = getattr(st, 'st_birthtime', None)
-    if birth is None:                 # z. B. Linux: kein Erstellungsdatum lesbar
-        return True
+# Metadaten-Probleme, die eine Kopie haben kann (Texte dazu stehen in der Oberfläche).
+#   size      Kopie unvollständig
+#   mtime     Änderungsdatum nicht übernommen
+#   birth     Erstellungsdatum nicht übernommen
+#   xattr     erweiterte Attribute (Finder-Tags, Herkunft ...) nicht übernommen
+#   birth_os  Betriebssystem kann das Erstellungsdatum grundsätzlich nicht setzen (Linux)
+TIME_TOLERANCE = 2.0          # FAT32 speichert Zeiten nur auf 2 Sekunden genau
+
+# Interne Attribute, die das System beim Kopieren absichtlich weglässt
+XATTR_IGNORE = ('com.apple.rootless', 'com.apple.decmpfs', 'com.apple.system.',
+                'security.', 'system.', 'trusted.')
+
+_libc = None
+
+
+def _mac_lib():
+    global _libc
+    if _libc is None:
+        import ctypes
+        lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        lib.copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+        lib.copyfile.restype = ctypes.c_int
+        lib.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+        lib.listxattr.restype = ctypes.c_ssize_t
+        lib.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p,
+                                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+        lib.setxattr.restype = ctypes.c_int
+        _libc = lib
+    return _libc
+
+
+def birth_time(st):
+    b = getattr(st, 'st_birthtime', None)
+    if b is None and IS_WIN:          # Windows vor Python 3.12: st_ctime ist das Erstellungsdatum
+        b = st.st_ctime
+    return b
+
+
+def list_xattrs(path):
+    """Namen der erweiterten Attribute, oder None, wenn das System sie nicht auslesen kann."""
     try:
-        # macOS zieht das Erstellungsdatum zurück, wenn die mtime früher liegt als es.
-        os.utime(dst, (birth, birth))
-        os.utime(dst, (st.st_atime, st.st_mtime))
-        if abs(os.stat(dst).st_birthtime - birth) > 1:
-            setfile = shutil.which('SetFile')      # Teil der Xcode Command Line Tools
-            if setfile:
-                subprocess.run([setfile, '-d',
-                                time.strftime('%m/%d/%Y %H:%M:%S', time.localtime(birth)), dst],
-                               check=False, capture_output=True)
-        return abs(os.stat(dst).st_birthtime - birth) <= 1
+        if hasattr(os, 'listxattr'):                      # Linux
+            names = os.listxattr(path, follow_symlinks=False)
+        elif IS_MAC:
+            import ctypes
+            lib, p = _mac_lib(), os.fsencode(path)
+            size = lib.listxattr(p, None, 0, 1)
+            if size < 0:
+                return None
+            buf = ctypes.create_string_buffer(size or 1)
+            size = lib.listxattr(p, buf, size, 1)
+            if size < 0:
+                return None
+            names = [n.decode('utf-8', 'replace') for n in buf.raw[:size].split(b'\0') if n]
+        else:
+            return None
+    except (OSError, AttributeError):
+        return None
+    return {n for n in names if not n.startswith(XATTR_IGNORE)}
+
+
+def set_test_xattr(path):
+    """Für die Probekopie: ein Attribut setzen. True, wenn das geklappt hat."""
+    try:
+        if hasattr(os, 'setxattr'):
+            os.setxattr(path, 'user.bildsortierer.test', b'1')
+            return True
+        if IS_MAC:
+            v = b'1'
+            return _mac_lib().setxattr(os.fsencode(path), b'de.bildsortierer.test', v, len(v), 0, 0) == 0
+    except (OSError, AttributeError):
+        pass
+    return False
+
+
+def _raw_copy(src, dst):
+    if IS_MAC:
+        try:
+            lib = _mac_lib()
+        except OSError:
+            lib = None
+        if lib is not None:
+            import ctypes
+            COPYFILE_ALL = 0xF        # ACL | STAT | XATTR | DATA
+            if lib.copyfile(os.fsencode(src), os.fsencode(dst), None, COPYFILE_ALL) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err), src)
+            return
+    shutil.copy2(src, dst)            # Inhalt, Änderungsdatum, Rechte, unter Linux auch xattrs
+
+
+def _win_set_birth(path, t):
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.windll.kernel32
+    k.CreateFileW.restype = wintypes.HANDLE
+    k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    h = k.CreateFileW(path, 0x100, 0x7, None, 3, 0x02000000, None)  # WRITE_ATTRIBUTES, OPEN_EXISTING
+    if not h or h == wintypes.HANDLE(-1).value:
+        return
+    try:
+        v = int((t + 11644473600) * 10_000_000)
+        ft = wintypes.FILETIME(v & 0xFFFFFFFF, v >> 32)
+        k.SetFileTime(wintypes.HANDLE(h), ctypes.byref(ft), None, None)
+    finally:
+        k.CloseHandle(wintypes.HANDLE(h))
+
+
+def _set_birth(dst, birth, st):
+    try:
+        if IS_WIN:
+            _win_set_birth(dst, birth)
+        elif IS_MAC:
+            # macOS zieht das Erstellungsdatum zurück, wenn die mtime früher liegt als es.
+            os.utime(dst, (birth, birth))
+            os.utime(dst, (st.st_atime, st.st_mtime))
+            if abs(os.stat(dst).st_birthtime - birth) > TIME_TOLERANCE:
+                setfile = shutil.which('SetFile')      # Teil der Xcode Command Line Tools
+                if setfile:
+                    subprocess.run([setfile, '-d',
+                                    time.strftime('%m/%d/%Y %H:%M:%S', time.localtime(birth)), dst],
+                                   check=False, capture_output=True)
     except OSError:
-        return False
+        pass                          # check_copy meldet, was fehlt
+
+
+def check_copy(src, dst):
+    """Vergleicht Kopie und Original. Gibt die Liste der Problem-Codes zurück (leer = alles da)."""
+    s, d = os.stat(src), os.stat(dst)
+    problems = []
+    if s.st_size != d.st_size:
+        problems.append('size')
+    if abs(s.st_mtime - d.st_mtime) > TIME_TOLERANCE:
+        problems.append('mtime')
+    bs, bd = birth_time(s), birth_time(d)
+    if bs is not None and (bd is None or abs(bs - bd) > TIME_TOLERANCE):
+        problems.append('birth')
+    xs = list_xattrs(src)
+    if xs:
+        missing = xs - (list_xattrs(dst) or set())
+        if missing:
+            problems.append('xattr')
+    return problems
+
+
+def copy_preserve(src, dst):
+    """Kopiert Datei samt Metadaten und prüft das Ergebnis. Gibt die Problem-Codes zurück."""
+    _raw_copy(src, dst)
+    st = os.stat(src)
+    birth = birth_time(st)
+    if birth is not None:
+        _set_birth(dst, birth, st)
+    return check_copy(src, dst)
+
+
+def check_destination(dst_dir):
+    """Probekopie in den Zielordner: kann er alle Metadaten speichern?"""
+    with tempfile.TemporaryDirectory() as tmp:
+        probe = os.path.join(tmp, 'probe.jpg')
+        with open(probe, 'wb') as f:
+            f.write(b'\xff\xd8\xff\xd9')
+        old = time.mktime((2005, 6, 15, 12, 0, 0, 0, 0, -1))
+        os.utime(probe, (old, old))                # macOS: setzt auch das Erstellungsdatum zurück
+        if IS_WIN:
+            _win_set_birth(probe, old)
+        os.utime(probe, (old, old + 3600))         # Änderungsdatum bewusst anders als Erstellung
+        set_test_xattr(probe)
+        target = os.path.join(dst_dir, unique_name(dst_dir, '.bildsortierer-probe.jpg'))
+        try:
+            problems = copy_preserve(probe, target)
+        finally:
+            if os.path.exists(target):
+                os.remove(target)
+        if birth_time(os.stat(probe)) is None:
+            problems.append('birth_os')
+        return problems
 
 
 def pick_folder(title):
@@ -271,9 +433,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({'error': 'Quelle und Ziel sind derselbe Ordner'})
                 name = unique_name(dst_dir, S.files[i])
                 target = os.path.join(dst_dir, name)
-                dates_ok = copy_preserve(src, target)
+                problems = copy_preserve(src, target)
                 S.copied[i] = target
-                return self._json({'name': name, 'dates_ok': dates_ok})
+                return self._json({'name': name, 'problems': problems})
+            if route == '/api/check_dst':
+                dst_dir = os.path.abspath(os.path.expanduser(str(data.get('dst', ''))))
+                if not os.path.isdir(dst_dir):
+                    return self._json({'error': 'Zielordner nicht gefunden: ' + dst_dir})
+                return self._json({'problems': check_destination(dst_dir)})
             if route == '/api/undo':
                 i = int(data['i'])
                 target = S.copied.pop(i, None)
@@ -322,6 +489,17 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 #prog { display: none; align-items: center; gap: 8px; font-size: 13px; color: #aaa; }
 #bar { width: 220px; height: 10px; background: #2a2a2a; border-radius: 999px; overflow: hidden; cursor: pointer; }
 #fill { height: 100%; width: 0; background: linear-gradient(90deg, #2f7d4f, #4fc27f); border-radius: 999px; transition: width .2s; }
+#metaWarn { display: none; background: #b3261e; color: #fff; border: 0; font-weight: 600; font-size: 14px; padding: 6px 12px; }
+#metaWarn:hover { background: #c8352c; }
+#overlay { position: fixed; inset: 0; background: rgba(0,0,0,.75); display: none; align-items: center; justify-content: center; z-index: 10; padding: 20px; }
+#overlay .box { background: #2a1414; border: 3px solid #e5484d; border-radius: 16px; max-width: 640px; width: 100%; padding: 28px 32px; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
+#overlay h2 { margin: 0 0 16px; font-size: 26px; color: #ff8a80; line-height: 1.25; }
+#overlay ul { margin: 0 0 16px; padding-left: 22px; font-size: 17px; line-height: 1.5; }
+#overlay li { margin-bottom: 8px; }
+#overlay .note { font-size: 14px; color: #ccc; line-height: 1.5; margin: 0 0 8px; }
+#overlay .btns { display: flex; gap: 12px; justify-content: flex-end; margin-top: 22px; flex-wrap: wrap; }
+#overlay .btns button { font-size: 16px; padding: 12px 20px; }
+#overlay .btns button.main { background: #2f7d4f; border-color: #3b9b63; font-weight: 600; }
 #msg { font-size: 13px; color: #e8b84a; flex: 1 1 0; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint { font-size: 12px; color: #777; }
 </style>
@@ -332,6 +510,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <button id="btnSrc">📂 Quellordner laden</button>
     <button id="btnDst">🎯 Zielordner wählen</button>
     <button id="btnJump" disabled>#️⃣ Springe zu …</button>
+    <button id="metaWarn" title="Klicken für Details">⚠️ Metadaten unvollständig</button>
     <span id="msg"></span>
     <div id="right">
       <div id="prog" title="Klicken, um an diese Stelle zu springen"><div id="bar"><div id="fill"></div></div><span id="pct"></span></div>
@@ -354,6 +533,17 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   </footer>
 </div>
 
+<div id="overlay" role="alertdialog" aria-modal="true">
+  <div class="box">
+    <h2 id="ovTitle"></h2>
+    <ul id="ovList"></ul>
+    <p class="note" id="ovHint"></p>
+    <p class="note">Gut zu wissen: Das <b>Aufnahmedatum</b> im Bild selbst (EXIF) ist davon nicht betroffen –
+      es steckt in der Datei und wird immer mitkopiert.</p>
+    <div class="btns" id="ovBtns"></div>
+  </div>
+</div>
+
 <script>
 (() => {
   const T = '__TOKEN__';
@@ -371,6 +561,74 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   const afterDialog = v => { keysBlockedUntil = Date.now() + 400; return v; };
   const ask = (msg, def) => afterDialog(prompt(msg, def));
   const sure = msg => afterDialog(confirm(msg));
+
+  // ---- Metadaten-Warnungen
+  const PROBLEM_TEXT = {
+    size: 'Die Kopie ist <b>unvollständig</b> – die Dateigröße stimmt nicht mit dem Original überein.',
+    mtime: 'Das <b>Änderungsdatum</b> wurde nicht übernommen. Programme, die nach Datei-Datum sortieren, zeigen das Bild dann mit dem heutigen Datum.',
+    birth: 'Das <b>Erstellungsdatum</b> wurde nicht übernommen. Im Finder bzw. Explorer steht bei „Erstellt“ dann das heutige Datum.',
+    xattr: '<b>Zusätzliche Datei-Infos</b> (z.&nbsp;B. Finder-Tags, Farbmarkierungen, Herkunft) wurden nicht übernommen.',
+    birth_os: 'Dieses Betriebssystem kann das <b>Erstellungsdatum</b> grundsätzlich nicht setzen (Linux). Änderungsdatum und Aufnahmedatum bleiben erhalten.',
+  };
+  const DST_HINT = 'Häufige Ursache: ein USB-Stick oder eine externe Festplatte im Format FAT32/exFAT oder ein Netzlaufwerk. ' +
+                   'Ein Ordner auf der eingebauten Festplatte speichert normalerweise alles.';
+  let accepted = new Set();        // für diesen Zielordner bereits bestätigte Probleme
+  let overlayOpen = false;
+
+  function warn(title, codes, hint, buttons) {
+    $('ovTitle').textContent = title;
+    $('ovList').innerHTML = codes.map(c => '<li>' + (PROBLEM_TEXT[c] || c) + '</li>').join('');
+    $('ovHint').textContent = hint || '';
+    $('ovHint').style.display = hint ? '' : 'none';
+    const box = $('ovBtns');
+    box.innerHTML = '';
+    overlayOpen = true;
+    $('overlay').style.display = 'flex';
+    return new Promise(resolve => {
+      buttons.forEach(([key, label, main]) => {
+        const b = document.createElement('button');
+        b.textContent = label;
+        if (main) b.className = 'main';
+        b.onclick = () => {
+          $('overlay').style.display = 'none';
+          overlayOpen = false;
+          afterDialog();
+          resolve(key);
+        };
+        box.appendChild(b);
+      });
+    });
+  }
+
+  function accept(codes) {
+    codes.filter(c => c !== 'size').forEach(c => accepted.add(c));
+    $('metaWarn').style.display = accepted.size ? 'inline-block' : 'none';
+  }
+  $('metaWarn').onclick = () => warn('⚠️ In diesen Zielordner werden nicht alle Metadaten übernommen',
+                                     [...accepted], DST_HINT, [['ok', 'OK', true]]);
+
+  // Zielordner setzen: vorher mit einer Probekopie prüfen, ob er alle Metadaten speichern kann
+  async function setDst(p) {
+    say('Prüfe Zielordner …');
+    const c = await api('/api/check_dst', { dst: p });
+    if (c.error) { say(c.error); return false; }
+    accepted = new Set();
+    accept([]);
+    if (c.problems.length === 1 && c.problems[0] === 'birth_os') {
+      await warn('⚠️ Hinweis: Unter Linux wird das Erstellungsdatum nicht übernommen', c.problems, '', [['ok', 'Verstanden', true]]);
+      accept(c.problems);
+    } else if (c.problems.length) {
+      const choice = await warn('⚠️ Dieser Zielordner kann nicht alle Metadaten speichern', c.problems, DST_HINT,
+                                [['other', 'Anderen Zielordner wählen', true], ['keep', 'Trotzdem verwenden']]);
+      if (choice === 'other') { say(''); return false; }
+      accept(c.problems);
+    }
+    dstPath = p;
+    say('Ziel: ' + p + (c.problems.length ? '' : ' ✓ Metadaten werden vollständig übernommen'));
+    savePos();
+    refresh();
+    return true;
+  }
 
   async function pickPath(kind) {
     const r = await api('/api/pick', { kind });
@@ -392,19 +650,18 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     const res = r.resume;
     if (res && res.idx > 0 && sure(`Beim letzten Mal warst du bei Bild ${res.idx + 1} von ${items.length}.\nDort weitermachen?`)) {
       idx = res.idx;
-      if (res.dst && !dstPath) { dstPath = res.dst; }
-      say('Weiter bei Bild ' + (idx + 1) + (res.dst ? ' · Ziel: ' + res.dst : ''));
+      show();
+      if (res.dst && !dstPath) await setDst(res.dst);
+      return;
     }
     show();
   };
 
   $('btnDst').onclick = async () => {
-    const p = await pickPath('dst');
-    if (!p) return;
-    dstPath = p;
-    say('Ziel: ' + p);
-    savePos();
-    refresh();
+    for (;;) {                     // so lange fragen, bis ein Ordner passt oder abgebrochen wird
+      const p = await pickPath('dst');
+      if (!p || await setDst(p)) return;
+    }
   };
 
   function show() {
@@ -470,17 +727,38 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   $('btnPrev').onclick = $('prev').onclick = () => go(-1);
   $('btnNext').onclick = $('next').onclick = () => go(1);
 
+  let busy = false;
   async function toggle() {
-    if (!items.length) return;
-    const it = items[idx];
+    if (!items.length || busy) return;
+    busy = true;
+    try { await toggleNow(); } finally { busy = false; }
+  }
+
+  async function toggleNow() {
+    const i = idx, it = items[i];
     if (!it.sel) {
       if (!dstPath) { say('Bitte zuerst einen Zielordner wählen.'); return; }
-      const r = await api('/api/copy', { i: idx, dst: dstPath });
+      const r = await api('/api/copy', { i, dst: dstPath });
       if (r.error) { say('Fehler: ' + r.error); return; }
       it.sel = true;
-      say('Kopiert: ' + r.name + (r.dates_ok ? '' : ' (Erstellungsdatum konnte nicht übernommen werden)'));
+      refresh();
+      const fresh = r.problems.filter(c => !accepted.has(c));
+      if (fresh.length) {
+        const choice = await warn('⚠️ Achtung: Bei diesem Bild wurden nicht alle Metadaten übernommen', fresh,
+                                  'Datei: ' + r.name + ' · ' + DST_HINT,
+                                  [['undo', 'Kopie wieder löschen'], ['keep', 'Kopie behalten', true]]);
+        if (choice === 'undo') {
+          await api('/api/undo', { i });
+          it.sel = false;
+          say('Kopie wieder entfernt.');
+          refresh();
+          return;
+        }
+        accept(fresh);
+      }
+      say('Kopiert: ' + r.name + (r.problems.length ? ' ⚠️ Metadaten unvollständig' : ''));
     } else {
-      await api('/api/undo', { i: idx });
+      await api('/api/undo', { i });
       it.sel = false;
       say('Kopie wieder entfernt.');
     }
@@ -489,7 +767,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   $('btnSel').onclick = toggle;
 
   addEventListener('keydown', e => {
-    if (Date.now() < keysBlockedUntil) { e.preventDefault(); return; }
+    if (overlayOpen || Date.now() < keysBlockedUntil) { e.preventDefault(); return; }
     if (e.key === 'ArrowLeft') { go(-1); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { go(1); e.preventDefault(); }
     else if (e.key === ' ' || e.key === 'Enter') { if (!e.repeat) toggle(); e.preventDefault(); }  // gedrückt halten = nur einmal
