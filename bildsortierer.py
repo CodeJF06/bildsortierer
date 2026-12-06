@@ -15,6 +15,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +26,8 @@ EXT = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif', '.bmp', '.svg', '.heic
 VIDEO = {'.mp4', '.mov', '.m4v', '.webm', '.mkv', '.ogv'}
 
 TOKEN = ''
+STATE_FILE = os.path.expanduser('~/.bildsortierer.json')
+_state_lock = threading.Lock()
 
 
 class State:
@@ -103,6 +106,43 @@ def pick_folder(title):
         return p or None
     except Exception:
         raise RuntimeError('kein Dialog')
+
+
+# ---------------------------------------------------------------- Fortschritt merken
+
+def load_progress():
+    try:
+        with open(STATE_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_progress(src, idx, name, dst):
+    """Merkt sich pro Quellordner die Position (Index + Dateiname) und den Zielordner."""
+    with _state_lock:
+        data = load_progress()
+        folders = data.setdefault('folders', {})
+        folders[src] = {'idx': idx, 'name': name, 'dst': dst, 'time': int(time.time())}
+        tmp = STATE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, STATE_FILE)
+
+
+def resume_info(src, files):
+    entry = load_progress().get('folders', {}).get(src)
+    if not isinstance(entry, dict):
+        return None
+    idx = entry.get('idx', 0)
+    name = entry.get('name')
+    if name in files:                      # bevorzugt per Dateiname, falls Dateien dazukamen
+        idx = files.index(name)
+    if not isinstance(idx, int) or not 0 <= idx < len(files):
+        return None
+    dst = entry.get('dst')
+    return {'idx': idx, 'dst': dst if dst and os.path.isdir(dst) else None}
 
 
 # ---------------------------------------------------------------- Server
@@ -211,8 +251,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isdir(folder):
                     return self._json({'error': 'Ordner nicht gefunden: ' + folder})
                 S.src, S.files, S.copied = folder, list_media(folder), {}
-                return self._json({'files': [
-                    {'name': f, 'video': os.path.splitext(f)[1].lower() in VIDEO} for f in S.files]})
+                return self._json({
+                    'files': [{'name': f, 'video': os.path.splitext(f)[1].lower() in VIDEO}
+                              for f in S.files],
+                    'resume': resume_info(folder, S.files)})
+            if route == '/api/pos':
+                i = int(data['i'])
+                if S.src and 0 <= i < len(S.files):
+                    dst = data.get('dst')
+                    save_progress(S.src, i, S.files[i], str(dst) if dst else None)
+                return self._json({'ok': True})
             if route == '/api/copy':
                 i = int(data['i'])
                 dst_dir = os.path.abspath(os.path.expanduser(str(data.get('dst', ''))))
@@ -279,12 +327,14 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   <header>
     <button id="btnSrc">📂 Quellordner laden</button>
     <button id="btnDst">🎯 Zielordner wählen</button>
+    <button id="btnJump" disabled>#️⃣ Springe zu …</button>
     <span id="msg"></span>
     <div id="info"></div>
   </header>
   <div id="stage">
     <div id="empty">Lade einen Ordner, um loszulegen.<br>
-      <span class="hint">Pfeiltasten ← → blättern · Leertaste / Enter wählt aus (nochmal drücken = wieder abwählen)</span></div>
+      <span class="hint">Pfeiltasten ← → blättern · Leertaste / Enter wählt aus (nochmal drücken = wieder abwählen) · G springt zu Nummer<br>
+      Die Position wird automatisch gemerkt – beim nächsten Laden desselben Ordners geht es dort weiter.</span></div>
     <button class="nav" id="prev" title="Zurück">‹</button>
     <button class="nav" id="next" title="Weiter">›</button>
     <div id="badge">✓ kopiert</div>
@@ -325,6 +375,12 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     items = r.files.map(f => ({ ...f, sel: false }));
     idx = 0;
     say(items.length ? '' : 'Keine Bilder oder Videos im Ordner gefunden.');
+    const res = r.resume;
+    if (res && res.idx > 0 && confirm(`Beim letzten Mal warst du bei Bild ${res.idx + 1} von ${items.length}.\nDort weitermachen?`)) {
+      idx = res.idx;
+      if (res.dst && !dstPath) { dstPath = res.dst; }
+      say('Weiter bei Bild ' + (idx + 1) + (res.dst ? ' · Ziel: ' + res.dst : ''));
+    }
     show();
   };
 
@@ -333,6 +389,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     if (!p) return;
     dstPath = p;
     say('Ziel: ' + p);
+    savePos();
     refresh();
   };
 
@@ -340,7 +397,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     const stage = $('stage');
     stage.querySelectorAll('img,video').forEach(n => n.remove());
     $('empty').style.display = items.length ? 'none' : '';
-    $('btnSel').disabled = !items.length;
+    $('btnSel').disabled = $('btnJump').disabled = !items.length;
     if (!items.length) { $('badge').style.display = 'none'; $('name').textContent = ''; refresh(); return; }
     const it = items[idx];
     const el = document.createElement(it.video ? 'video' : 'img');
@@ -349,8 +406,28 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     el.onerror = () => say('Dieses Format kann der Browser nicht anzeigen: ' + it.name);
     stage.insertBefore(el, $('empty'));
     $('name').textContent = it.name;
+    savePos();
     refresh();
   }
+
+  let posTimer = null;
+  function savePos() {             // kurz verzögert, damit schnelles Blättern nicht dauernd schreibt
+    if (!items.length) return;
+    clearTimeout(posTimer);
+    posTimer = setTimeout(() => api('/api/pos', { i: idx, dst: dstPath }), 300);
+  }
+
+  function jump() {
+    if (!items.length) return;
+    const v = prompt(`Zu welchem Bild springen? (1 – ${items.length})`, idx + 1);
+    if (v === null) return;
+    const n = parseInt(v, 10);
+    if (!(n >= 1 && n <= items.length)) { say('Ungültige Nummer: ' + v); return; }
+    idx = n - 1;
+    say('');
+    show();
+  }
+  $('btnJump').onclick = jump;
 
   function refresh() {
     const n = items.filter(i => i.sel).length;
@@ -389,6 +466,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     if (e.key === 'ArrowLeft') { go(-1); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { go(1); e.preventDefault(); }
     else if (e.key === ' ' || e.key === 'Enter') { toggle(); e.preventDefault(); }
+    else if (e.key === 'g' || e.key === 'G') { jump(); e.preventDefault(); }
   });
 })();
 </script>
@@ -403,7 +481,7 @@ def main():
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     url = f'http://127.0.0.1:{server.server_address[1]}/?t={TOKEN}'
     print('Bildsortierer läuft:', url)
-    print('Beenden mit Strg+C.')
+    print('Beenden mit Strg+C. Die Position wird automatisch gemerkt.')
     webbrowser.open(url)
     try:
         server.serve_forever()
