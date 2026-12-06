@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Bildsortierer – Ordner laden, groß durchblättern, Auswahl in Zielordner kopieren.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Bildsortierer – Fotos und Videos groß durchblättern und eine Auswahl in einen Zielordner kopieren.
 
-Start:  python3 bildsortierer.py
-Die Oberfläche öffnet sich im Browser (Chrome, Firefox, Safari ...).
-Kopiert wird durch dieses Skript, dadurch bleiben Datums- und Datei-Metadaten
-(Änderungsdatum, Erstellungsdatum, erweiterte Attribute wie Finder-Tags) erhalten.
-Jede Kopie wird danach mit dem Original verglichen; fehlt etwas, warnt die Oberfläche
-deutlich. Das Aufnahmedatum (EXIF) steckt in der Bilddatei selbst und bleibt immer erhalten.
+Start:  python3 bildsortierer.py          (Hilfe: python3 bildsortierer.py --help)
+
+Die Oberfläche öffnet sich im Browser, alles läuft lokal. Jede Kopie wird Byte für Byte
+mit dem Original verglichen (EXIF-Daten wie Aufnahmedatum stecken in der Datei); Datei-Datum,
+Erstellungsdatum und erweiterte Attribute (z. B. Finder-Tags) werden mit übernommen.
 Nur Python-Standardbibliothek, keine Installation nötig.
+
+Copyright (C) 2026 CodeJF06
+This program is free software: you can redistribute it and/or modify it under the terms of
+the GNU General Public License as published by the Free Software Foundation, either version 3
+of the License, or (at your option) any later version. It is distributed WITHOUT ANY WARRANTY.
+See the LICENSE file or <https://www.gnu.org/licenses/>.
 """
 import json
 import mimetypes
@@ -477,7 +483,8 @@ def exif_info(path):
         parts.append(cam)
     f = frac(ex.get(0x829D))
     if f:
-        parts.append('f/' + f'{f:.1f}'.removesuffix('.0').replace('.', ','))
+        fs = f'{f:.1f}'
+        parts.append('f/' + (fs[:-2] if fs.endswith('.0') else fs).replace('.', ','))
     x = frac(ex.get(0x829A))
     if x:
         parts.append(f'1/{round(1 / x)} s' if x < 1 else f'{x:g} s')
@@ -1592,7 +1599,21 @@ def make_starter():
     return 0
 
 
+HELP = """Bildsortierer – Fotos durchblättern und eine Auswahl mit Metadaten kopieren.
+
+  python3 bildsortierer.py                              Programm starten (öffnet den Browser)
+  python3 bildsortierer.py --starter                    Doppelklick-Starter auf dem Schreibtisch anlegen
+  python3 bildsortierer.py --selbsttest [ZIELORDNER]    prüfen, ob der Zielordner alle Metadaten speichert
+  python3 bildsortierer.py --reparieren QUELLE ZIEL     Metadaten früher kopierter Bilder nachziehen
+  python3 bildsortierer.py --help                       diese Hilfe
+
+Englische Aliase: --launcher, --selftest, --repair"""
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('-h', '--help', '--hilfe'):
+        print(HELP)
+        return
     if len(sys.argv) > 1 and sys.argv[1] in ('--selbsttest', '--selftest'):
         default = os.path.expanduser('~/Desktop')
         sys.exit(selftest(sys.argv[2] if len(sys.argv) > 2 else
@@ -1604,6 +1625,10 @@ def main():
         sys.exit(repair(sys.argv[2], sys.argv[3]))
     if len(sys.argv) > 1 and sys.argv[1] in ('--starter', '--launcher'):
         sys.exit(make_starter())
+    if len(sys.argv) > 1:
+        print('Unbekannte Option:', sys.argv[1], '\n')
+        print(HELP)
+        sys.exit(2)
     global TOKEN
     TOKEN = secrets.token_urlsafe(16)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
