@@ -780,7 +780,101 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 '''
 
 
+# ---------------------------------------------------------------- Selbsttest
+
+def _fs_type(path):
+    try:
+        if IS_MAC:
+            out = subprocess.run(['mount'], capture_output=True, text=True).stdout
+            best = ('', '?')
+            for line in out.splitlines():      # "/dev/disk3s1 on /System/Volumes/Data (apfs, local, ...)"
+                m = re.match(r'.+? on (.+) \(([^,)]+)', line)
+                if m and (path + '/').startswith(m.group(1).rstrip('/') + '/') and len(m.group(1)) > len(best[0]):
+                    best = (m.group(1), m.group(2))
+            return f'{best[1]} (eingehängt unter {best[0]})'
+        if sys.platform.startswith('linux'):
+            return subprocess.run(['findmnt', '-no', 'FSTYPE', '-T', path],
+                                  capture_output=True, text=True).stdout.strip() or '?'
+    except OSError:
+        pass
+    return '?'
+
+
+def _fmt_time(t):
+    return '–' if t is None else time.strftime('%d.%m.%Y %H:%M:%S', time.localtime(t))
+
+
+def selftest(dst_dir):
+    """Probekopie mit altem Datum, Finder-Tag und Zusatzattribut; druckt einen Bericht zum Weitergeben."""
+    import platform
+    import plistlib
+    dst_dir = os.path.abspath(os.path.expanduser(dst_dir))
+    print('=== Bildsortierer Selbsttest ===')
+    print('System :', platform.platform(), '| Python', platform.python_version())
+    print('Ziel   :', dst_dir)
+    if not os.path.isdir(dst_dir):
+        print('FEHLER : Ordner gibt es nicht.')
+        return 1
+    print('Format :', _fs_type(dst_dir))
+    method = 'shutil.copy2'
+    if IS_MAC:
+        try:
+            _mac_lib()
+            method = 'macOS copyfile (COPYFILE_ALL)'
+        except OSError as e:
+            method = f'shutil.copy2 – copyfile nicht ladbar: {e}'
+    print('Kopie  :', method)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, 'selbsttest.jpg')
+        with open(src, 'wb') as f:
+            f.write(b'\xff\xd8\xff\xd9' * 1000)
+        old = time.mktime((2005, 6, 15, 12, 0, 0, 0, 0, -1))
+        os.utime(src, (old, old))
+        if IS_WIN:
+            _win_set_birth(src, old)
+        os.utime(src, (old, old + 3600))
+        attrs = []
+        if set_test_xattr(src):
+            attrs.append('Testattribut')
+        if IS_MAC:                                 # roter Finder-Tag
+            v = plistlib.dumps(['Rot\n6'], fmt=plistlib.FMT_BINARY)
+            if _mac_lib().setxattr(os.fsencode(src), b'com.apple.metadata:_kMDItemUserTags', v, len(v), 0, 0) == 0:
+                attrs.append('Finder-Tag „Rot“')
+        print('Quelle :', ', '.join(attrs) or 'keine Zusatzattribute setzbar')
+
+        target = os.path.join(dst_dir, unique_name(dst_dir, '.bildsortierer-selbsttest.jpg'))
+        try:
+            problems = copy_preserve(src, target)
+            s, d = os.stat(src), os.stat(target)
+            print()
+            print(f'{"":16}{"Original":22}Kopie')
+            print(f'{"Größe":16}{s.st_size:<22}{d.st_size}')
+            print(f'{"Geändert":16}{_fmt_time(s.st_mtime):22}{_fmt_time(d.st_mtime)}')
+            print(f'{"Erstellt":16}{_fmt_time(birth_time(s)):22}{_fmt_time(birth_time(d))}')
+            print(f'{"Attribute":16}{", ".join(sorted(list_xattrs(src) or [])) or "–"}')
+            print(f'{"":16}→ {", ".join(sorted(list_xattrs(target) or [])) or "–"}')
+        except OSError as e:
+            print('FEHLER beim Kopieren:', e)
+            return 1
+        finally:
+            if os.path.exists(target):
+                os.remove(target)
+    if birth_time(os.stat(dst_dir)) is None:
+        problems.append('birth_os')
+    print()
+    if problems:
+        print('ERGEBNIS: ✗ Nicht vollständig:', ', '.join(problems))
+    else:
+        print('ERGEBNIS: ✓ Alle Metadaten werden übernommen.')
+    return 1 if problems else 0
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('--selbsttest', '--selftest'):
+        default = os.path.expanduser('~/Desktop')
+        sys.exit(selftest(sys.argv[2] if len(sys.argv) > 2 else
+                          default if os.path.isdir(default) else os.path.expanduser('~')))
     global TOKEN
     TOKEN = secrets.token_urlsafe(16)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
