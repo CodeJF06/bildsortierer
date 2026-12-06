@@ -1378,17 +1378,52 @@ def selftest(dst_dir):
     return 1 if problems else 0
 
 
+def make_starter():
+    """Legt auf dem Schreibtisch eine Datei an, die das Programm per Doppelklick startet."""
+    script = os.path.abspath(__file__)
+    py = sys.executable or 'python3'
+    desk = os.path.expanduser('~/Desktop')
+    if not os.path.isdir(desk):
+        desk = os.path.expanduser('~')
+    if IS_WIN:
+        path = os.path.join(desk, 'Bildsortierer.bat')
+        body = (f'@echo off\r\n"{py}" "{script}"\r\n'
+                'if errorlevel 1 pause\r\n')
+    else:
+        path = os.path.join(desk, 'Bildsortierer.command' if IS_MAC else 'bildsortierer.sh')
+        q = lambda x: "'" + x.replace("'", "'\\''") + "'"
+        body = ('#!/bin/bash\n'
+                f'S={q(script)}\n'
+                'if [ ! -f "$S" ]; then\n'
+                '  echo "bildsortierer.py nicht gefunden: $S"\n'
+                '  echo "Wurde die Datei verschoben? Dann dort einmal --starter ausfuehren."\n'
+                '  read -r -p "Enter zum Schliessen"; exit 1\n'
+                'fi\n'
+                f'exec {q(py)} "$S"\n')
+    with open(path, 'w', encoding='utf-8', newline='') as f:
+        f.write(body)
+    if not IS_WIN:
+        os.chmod(path, 0o755)
+    print('Starter angelegt:', path)
+    print('Ab jetzt reicht ein Doppelklick darauf.')
+    print('Wichtig: bildsortierer.py nicht verschieben (sonst --starter nochmal ausführen).')
+    return 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ('--selbsttest', '--selftest'):
         default = os.path.expanduser('~/Desktop')
         sys.exit(selftest(sys.argv[2] if len(sys.argv) > 2 else
                           default if os.path.isdir(default) else os.path.expanduser('~')))
+    if len(sys.argv) > 1 and sys.argv[1] in ('--starter', '--launcher'):
+        sys.exit(make_starter())
     global TOKEN
     TOKEN = secrets.token_urlsafe(16)
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     url = f'http://127.0.0.1:{server.server_address[1]}/?t={TOKEN}'
     print('Bildsortierer läuft:', url)
-    print('Beenden mit Strg+C. Die Position wird automatisch gemerkt.')
+    print('Beenden: dieses Fenster schließen (oder Strg+C).')
+    print('Die Position wird automatisch gemerkt.')
     webbrowser.open(url)
     try:
         server.serve_forever()

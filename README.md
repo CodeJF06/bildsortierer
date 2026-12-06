@@ -8,6 +8,8 @@ python3 bildsortierer.py
 
 Die Oberfläche öffnet sich im Browser. Es wird nur die Python-Standardbibliothek gebraucht.
 
+**Per Doppelklick starten:** Einmal `python3 bildsortierer.py --starter` ausführen. Das legt auf dem Schreibtisch `Bildsortierer.command` an (Windows: `Bildsortierer.bat`), danach reicht ein Doppelklick. Zum Beenden das Terminal-Fenster schließen. Wer das Repo klont, kann auch das mitgelieferte `Bildsortierer.command` neben der `.py` doppelklicken. Heruntergeladene `.command`-Dateien blockiert macOS beim ersten Mal; dann Rechtsklick → Öffnen.
+
 **Tasten:** ← → blättern · Leertaste/Enter auswählen bzw. wieder abwählen (entfernt die Kopie) · G = springe zu Nummer · Ü (oder U) = Übersicht · Doppelklick / Mausrad = Zoom, 0 = zurück
 
 **Weitermachen:** Die Position wird pro Quellordner in `~/.bildsortierer.json` gemerkt. Lädt man denselben Ordner wieder, fragt das Programm, ob es dort weitergehen soll (Zielordner inklusive).
