@@ -307,7 +307,8 @@ button:disabled { opacity: .4; cursor: default; }
 button.primary { background: #2f7d4f; border-color: #3b9b63; font-weight: 600; padding: 12px 36px; font-size: 17px; }
 button.primary:hover:not(:disabled) { background: #379259; }
 button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
-#info { margin-left: auto; font-size: 14px; color: #aaa; text-align: right; }
+#right { margin-left: auto; display: flex; align-items: center; gap: 12px; white-space: nowrap; }
+#info { font-size: 14px; color: #aaa; text-align: right; }
 #stage { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; background: #0b0b0b; }
 #stage img, #stage video { max-width: 100%; max-height: 100%; object-fit: contain; }
 #empty { color: #777; text-align: center; padding: 20px; line-height: 1.6; }
@@ -318,11 +319,10 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 #prev { left: 0; }
 #next { right: 0; }
 #next:hover { background: linear-gradient(270deg, rgba(0,0,0,.4), transparent); }
-#prog { display: none; align-items: center; gap: 8px; margin-left: auto; font-size: 13px; color: #aaa; }
+#prog { display: none; align-items: center; gap: 8px; font-size: 13px; color: #aaa; }
 #bar { width: 220px; height: 10px; background: #2a2a2a; border-radius: 999px; overflow: hidden; cursor: pointer; }
 #fill { height: 100%; width: 0; background: linear-gradient(90deg, #2f7d4f, #4fc27f); border-radius: 999px; transition: width .2s; }
-#prog + #info { margin-left: 0; }
-#msg { font-size: 13px; color: #e8b84a; }
+#msg { font-size: 13px; color: #e8b84a; flex: 1 1 0; min-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint { font-size: 12px; color: #777; }
 </style>
 </head>
@@ -333,8 +333,10 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <button id="btnDst">🎯 Zielordner wählen</button>
     <button id="btnJump" disabled>#️⃣ Springe zu …</button>
     <span id="msg"></span>
-    <div id="prog" title="Klicken, um an diese Stelle zu springen"><div id="bar"><div id="fill"></div></div><span id="pct"></span></div>
-    <div id="info"></div>
+    <div id="right">
+      <div id="prog" title="Klicken, um an diese Stelle zu springen"><div id="bar"><div id="fill"></div></div><span id="pct"></span></div>
+      <div id="info"></div>
+    </div>
   </header>
   <div id="stage">
     <div id="empty">Lade einen Ordner, um loszulegen.<br>
@@ -356,17 +358,24 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 (() => {
   const T = '__TOKEN__';
   const $ = id => document.getElementById(id);
-  const say = t => { $('msg').textContent = t || ''; };
+  const say = t => { $('msg').textContent = t || ''; $('msg').title = t || ''; };
   const api = (p, b) => fetch(p + '?t=' + T, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b || {})
   }).then(r => r.json());
 
   let items = [], idx = 0, srcPath = null, dstPath = null;
 
+  // Nach einem Dialog (confirm/prompt) kurz alle Tasten ignorieren: sonst landet das
+  // Enter, mit dem der Dialog bestätigt wurde, auf der Seite und kopiert das Bild.
+  let keysBlockedUntil = 0;
+  const afterDialog = v => { keysBlockedUntil = Date.now() + 400; return v; };
+  const ask = (msg, def) => afterDialog(prompt(msg, def));
+  const sure = msg => afterDialog(confirm(msg));
+
   async function pickPath(kind) {
     const r = await api('/api/pick', { kind });
     if (r.error === 'nopicker') {
-      return prompt((kind === 'src' ? 'Quellordner' : 'Zielordner') + ' (voller Pfad):') || null;
+      return ask((kind === 'src' ? 'Quellordner' : 'Zielordner') + ' (voller Pfad):') || null;
     }
     return r.path;
   }
@@ -381,7 +390,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     idx = 0;
     say(items.length ? '' : 'Keine Bilder oder Videos im Ordner gefunden.');
     const res = r.resume;
-    if (res && res.idx > 0 && confirm(`Beim letzten Mal warst du bei Bild ${res.idx + 1} von ${items.length}.\nDort weitermachen?`)) {
+    if (res && res.idx > 0 && sure(`Beim letzten Mal warst du bei Bild ${res.idx + 1} von ${items.length}.\nDort weitermachen?`)) {
       idx = res.idx;
       if (res.dst && !dstPath) { dstPath = res.dst; }
       say('Weiter bei Bild ' + (idx + 1) + (res.dst ? ' · Ziel: ' + res.dst : ''));
@@ -424,7 +433,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 
   function jump() {
     if (!items.length) return;
-    const v = prompt(`Zu welchem Bild springen? (1 – ${items.length})`, idx + 1);
+    const v = ask(`Zu welchem Bild springen? (1 – ${items.length})`, idx + 1);
     if (v === null) return;
     const n = parseInt(v, 10);
     if (!(n >= 1 && n <= items.length)) { say('Ungültige Nummer: ' + v); return; }
@@ -480,9 +489,10 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   $('btnSel').onclick = toggle;
 
   addEventListener('keydown', e => {
+    if (Date.now() < keysBlockedUntil) { e.preventDefault(); return; }
     if (e.key === 'ArrowLeft') { go(-1); e.preventDefault(); }
     else if (e.key === 'ArrowRight') { go(1); e.preventDefault(); }
-    else if (e.key === ' ' || e.key === 'Enter') { toggle(); e.preventDefault(); }
+    else if (e.key === ' ' || e.key === 'Enter') { if (!e.repeat) toggle(); e.preventDefault(); }  // gedrückt halten = nur einmal
     else if (e.key === 'g' || e.key === 'G') { jump(); e.preventDefault(); }
   });
 })();
