@@ -18,6 +18,8 @@ Die Oberfläche öffnet sich im Browser. Es wird nur die Python-Standardbiblioth
 
 **Selbsttest:** `python3 bildsortierer.py --selbsttest [ZIELORDNER]` macht eine Probekopie (altes Datum, Finder-Tag auf dem Mac) in den Ordner (Standard: Schreibtisch), vergleicht alles und druckt einen Bericht. Die Probedatei wird danach wieder gelöscht.
 
+**Metadaten nachziehen:** `python3 bildsortierer.py --reparieren QUELLORDNER ZIELORDNER` überträgt Datei-Datum, Erstellungsdatum und Finder-Tags nachträglich auf schon kopierte Bilder (z. B. aus einer älteren Programmversion). Angefasst werden nur Dateien, die im Ziel gleich heißen und Byte für Byte identisch sind; der Bildinhalt selbst wird nie verändert.
+
 **Übersicht:** Raster mit Vorschaubildern aller Dateien. Ausgewählte sind markiert, Klick öffnet das Bild, Filter „Nur ausgewählte“ / „Nur nicht ausgewählte“. Als Vorschau dient das in Kamera-/Handy-JPEGs eingebettete EXIF-Vorschaubild, auf dem Mac sonst `sips`, notfalls das Original. Es werden nur die sichtbaren Kacheln gezeichnet, deshalb läuft das auch bei über 10 000 Bildern flüssig.
 
 **Schon im Ziel:** Dateien, die mit gleichem Namen und gleicher Größe bereits im Zielordner liegen (z. B. von einem früheren Durchgang), werden erkannt, blau markiert und nicht noch einmal kopiert.

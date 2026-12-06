@@ -1410,6 +1410,80 @@ def selftest(dst_dir):
     return 1 if problems else 0
 
 
+def _copy_xattrs(src, dst):
+    """Nur die erweiterten Attribute (Finder-Tags usw.) übertragen, Inhalt bleibt unberührt."""
+    if IS_MAC:
+        import ctypes
+        lib = _mac_lib()
+        if lib.copyfile(os.fsencode(src), os.fsencode(dst), None, 0x4) != 0:   # COPYFILE_XATTR
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err), dst)
+    elif hasattr(os, 'listxattr'):
+        for n in os.listxattr(src):
+            os.setxattr(dst, n, os.getxattr(src, n))
+
+
+def repair(src_dir, dst_dir):
+    """Metadaten früher kopierter Bilder nachträglich vom Original übernehmen.
+    Angefasst werden nur Dateien, die im Ziel mit gleichem Namen liegen und Byte für Byte gleich sind."""
+    for d in (src_dir, dst_dir):
+        if not os.path.isdir(d):
+            print('Ordner nicht gefunden:', d)
+            return 1
+    if os.path.realpath(src_dir) == os.path.realpath(dst_dir):
+        print('Quelle und Ziel sind derselbe Ordner.')
+        return 1
+    there = set(os.listdir(dst_dir))
+    names = [n for n in list_media(src_dir) if n in there]
+    print(f'=== Metadaten nachziehen ===\nQuelle: {src_dir}\nZiel  : {dst_dir}')
+    print(f'{len(names)} Dateien liegen mit gleichem Namen in beiden Ordnern. Prüfe ...\n')
+    ok = fixed = 0
+    different, still, failed = [], {}, []
+    for i, name in enumerate(names, 1):
+        a, b = os.path.join(src_dir, name), os.path.join(dst_dir, name)
+        try:
+            probs = check_copy(a, b)
+            if 'size' in probs or 'content' in probs:
+                different.append(name)              # anderes Bild mit gleichem Namen: nicht anfassen
+            elif not probs:
+                ok += 1
+            else:
+                st = os.stat(a)
+                if 'xattr' in probs:
+                    try:
+                        _copy_xattrs(a, b)
+                    except OSError:
+                        pass
+                os.utime(b, (st.st_atime, st.st_mtime))
+                if birth_time(st) is not None:
+                    _set_birth(b, birth_time(st), st)
+                rest = [p for p in check_copy(a, b) if p != 'birth_os']
+                if rest:
+                    for p in rest:
+                        still[p] = still.get(p, 0) + 1
+                else:
+                    fixed += 1
+        except OSError as e:
+            failed.append(f'{name}: {e.strerror or e}')
+        if i % 100 == 0 or i == len(names):
+            print(f'\r  {i}/{len(names)}', end='', flush=True)
+    print('\n')
+    print(f'✓ schon in Ordnung : {ok}')
+    print(f'✓ repariert        : {fixed}')
+    labels = {'mtime': 'Änderungsdatum', 'birth': 'Erstellungsdatum', 'xattr': 'Finder-Tags/Attribute'}
+    for p, n in still.items():
+        print(f'✗ {labels.get(p, p)} ließ sich nicht setzen: {n}')
+    if different:
+        print(f'! {len(different)} Dateien heißen gleich, sind aber andere Bilder (nicht angefasst), z. B.:')
+        for n in different[:5]:
+            print('    ', n)
+    if failed:
+        print(f'✗ {len(failed)} Fehler, z. B.:')
+        for f in failed[:5]:
+            print('    ', f)
+    return 0 if not still and not failed else 1
+
+
 def make_starter():
     """Legt auf dem Schreibtisch eine Datei an, die das Programm per Doppelklick startet."""
     script = os.path.abspath(__file__)
@@ -1447,6 +1521,11 @@ def main():
         default = os.path.expanduser('~/Desktop')
         sys.exit(selftest(sys.argv[2] if len(sys.argv) > 2 else
                           default if os.path.isdir(default) else os.path.expanduser('~')))
+    if len(sys.argv) > 1 and sys.argv[1] in ('--reparieren', '--repair'):
+        if len(sys.argv) != 4:
+            print('Aufruf: python3 bildsortierer.py --reparieren QUELLORDNER ZIELORDNER')
+            sys.exit(2)
+        sys.exit(repair(sys.argv[2], sys.argv[3]))
     if len(sys.argv) > 1 and sys.argv[1] in ('--starter', '--launcher'):
         sys.exit(make_starter())
     global TOKEN
