@@ -70,7 +70,9 @@ def unique_name(folder, name):
 
 
 # Metadaten-Probleme, die eine Kopie haben kann (Texte dazu stehen in der Oberfläche).
-#   size      Kopie unvollständig
+#   size      Kopie unvollständig                      } Inhalt beschädigt: EXIF (Aufnahmedatum,
+#   content   Inhalt weicht vom Original ab             } Kamera, Blende ...) wäre betroffen -> große Warnung
+#   -- alles Folgende ist nur Dateisystem-Information (Finder), die Bilddaten sind unberührt:
 #   mtime     Änderungsdatum nicht übernommen
 #   birth     Erstellungsdatum nicht übernommen
 #   xattr     erweiterte Attribute (Finder-Tags, Herkunft ...) nicht übernommen
@@ -196,12 +198,25 @@ def _set_birth(dst, birth, st):
         pass                          # check_copy meldet, was fehlt
 
 
+def same_bytes(a, b):
+    """Inhalt Byte für Byte vergleichen (bewusst ohne den Cache von filecmp, der auf Datum/Größe vertraut)."""
+    with open(a, 'rb') as fa, open(b, 'rb') as fb:
+        while True:
+            x, y = fa.read(1 << 20), fb.read(1 << 20)
+            if x != y:
+                return False
+            if not x:
+                return True
+
+
 def check_copy(src, dst):
     """Vergleicht Kopie und Original. Gibt die Liste der Problem-Codes zurück (leer = alles da)."""
     s, d = os.stat(src), os.stat(dst)
     problems = []
     if s.st_size != d.st_size:
         problems.append('size')
+    elif not same_bytes(src, dst):                      # Byte für Byte – hier stecken EXIF-Daten
+        problems.append('content')
     if abs(s.st_mtime - d.st_mtime) > TIME_TOLERANCE:
         problems.append('mtime')
     bs, bd = birth_time(s), birth_time(d)
@@ -316,6 +331,95 @@ def _thumb_from_tiff(t):
     if off and ln and off + ln <= len(t) and t[off:off + 2] == b'\xff\xd8':
         return t[off:off + ln], orientation
     return None
+
+
+def _jpeg_exif_block(path):
+    """Der TIFF-Teil des EXIF-Segments eines JPEGs (oder None)."""
+    with open(path, 'rb') as f:
+        head = f.read(256 * 1024)
+    if head[:2] != b'\xff\xd8':
+        return None
+    pos = 2
+    while pos + 4 <= len(head) and head[pos] == 0xFF:
+        marker = head[pos + 1]
+        if marker in (0xD9, 0xDA):
+            return None
+        seglen = int.from_bytes(head[pos + 2:pos + 4], 'big')
+        if marker == 0xE1 and head[pos + 4:pos + 10] == b'Exif\0\0':
+            return head[pos + 10:pos + 2 + seglen]
+        pos += 2 + seglen
+    return None
+
+
+_TIFF_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8, 13: 4}
+
+
+def _read_ifd(t, e, off):
+    """Ein IFD als {tag: wert}; Texte, Zahlen und Brüche werden ausgepackt."""
+    def u(o, n):
+        if o + n > len(t):
+            raise ValueError
+        return int.from_bytes(t[o:o + n], e)
+    out = {}
+    for k in range(u(off, 2)):
+        b = off + 2 + 12 * k
+        tag, typ, cnt = u(b, 2), u(b + 2, 2), u(b + 4, 4)
+        size = _TIFF_SIZES.get(typ, 0) * cnt
+        if not size or size > 4096:
+            continue
+        vo = b + 8 if size <= 4 else u(b + 8, 4)
+        if vo + size > len(t):
+            continue
+        if typ == 2:
+            out[tag] = t[vo:vo + size].split(b'\0')[0].decode('utf-8', 'replace').strip()
+        elif typ == 3:
+            out[tag] = u(vo, 2)
+        elif typ in (4, 9, 13):
+            out[tag] = u(vo, 4)
+        elif typ in (5, 10):
+            num, den = u(vo, 4), u(vo + 4, 4)
+            out[tag] = (num, den)
+    return out
+
+
+def exif_info(path):
+    """Aufnahmedatum und Kameradaten eines JPEGs als lesbare Texte (leere Liste, wenn keine da)."""
+    try:
+        t = _jpeg_exif_block(path)
+        e = {b'II': 'little', b'MM': 'big'}.get(t[:2]) if t else None
+        if not e:
+            return []
+        ifd0 = _read_ifd(t, e, int.from_bytes(t[4:8], e))
+        ex = _read_ifd(t, e, ifd0[0x8769]) if isinstance(ifd0.get(0x8769), int) else {}
+    except (OSError, ValueError):
+        return []
+
+    def frac(v):
+        return v[0] / v[1] if isinstance(v, tuple) and v[1] else None
+
+    parts = []
+    d = ex.get(0x9003) or ifd0.get(0x0132)            # Aufnahmedatum, sonst Datum der Datei
+    m = re.match(r'(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d)', d or '')
+    if m:
+        parts.append(f'{m[3]}.{m[2]}.{m[1]} {m[4]}:{m[5]}')
+    make, model = ifd0.get(0x010F, ''), ifd0.get(0x0110, '')
+    cam = model if model.lower().startswith(make.lower().split(' ')[0]) else f'{make} {model}'.strip()
+    if cam:
+        parts.append(cam)
+    f = frac(ex.get(0x829D))
+    if f:
+        parts.append('f/' + f'{f:.1f}'.removesuffix('.0').replace('.', ','))
+    x = frac(ex.get(0x829A))
+    if x:
+        parts.append(f'1/{round(1 / x)} s' if x < 1 else f'{x:g} s')
+    if ex.get(0x8827):
+        parts.append(f'ISO {ex[0x8827]}')
+    fl = frac(ex.get(0x920A))
+    if fl:
+        parts.append((f'{fl:.0f}' if fl >= 10 else f'{fl:.1f}'.replace('.', ',')) + ' mm')
+    if 0x8825 in ifd0:
+        parts.append('📍 GPS')
+    return parts
 
 
 def exif_thumb(path):
@@ -583,6 +687,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not os.path.isdir(dst_dir):
                     return self._json({'error': 'Zielordner nicht gefunden: ' + dst_dir})
                 return self._json({'problems': check_destination(dst_dir)})
+            if route == '/api/info':
+                i = int(data['i'])
+                return self._json({'i': i, 'exif': exif_info(os.path.join(S.src, S.files[i]))})
             if route == '/api/earlier':
                 dst_dir = os.path.abspath(os.path.expanduser(str(data.get('dst', ''))))
                 return self._json({'indices': already_in_dst(dst_dir) if S.src else []})
@@ -625,7 +732,16 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 #stage img, #stage video { max-width: 100%; max-height: 100%; object-fit: contain; }
 #empty { color: #777; text-align: center; padding: 20px; line-height: 1.6; }
 #badge { position: absolute; top: 12px; right: 12px; background: #2f7d4f; padding: 4px 12px; border-radius: 999px; font-size: 14px; display: none; }
-#name { position: absolute; left: 12px; bottom: 10px; font-size: 13px; color: #bbb; background: rgba(0,0,0,.55); padding: 3px 8px; border-radius: 6px; max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#stage { overflow: hidden; }
+#name { position: absolute; left: 12px; bottom: 10px; font-size: 13px; color: #bbb; background: rgba(0,0,0,.6); padding: 4px 9px; border-radius: 6px; max-width: 75%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; z-index: 2; line-height: 1.45; }
+#name:empty { display: none; }
+#exif { color: #e6e6e6; font-size: 14px; }
+#stage img.zoomable { cursor: zoom-in; transform-origin: 0 0; will-change: transform; }
+#stage img.zoomed { cursor: grab; }
+#stage img.zoomed.drag { cursor: grabbing; }
+#stage.zoom .nav { display: none; }
+#zoomInfo { position: absolute; right: 12px; bottom: 10px; font-size: 13px; background: rgba(0,0,0,.6); padding: 3px 9px; border-radius: 6px; display: none; z-index: 2; }
+#badge { z-index: 2; }
 .nav { position: absolute; top: 0; bottom: 0; width: 18%; background: none; border: 0; color: #fff; font-size: 40px; opacity: 0; cursor: pointer; border-radius: 0; }
 .nav:hover { opacity: .6; background: linear-gradient(90deg, rgba(0,0,0,.4), transparent); }
 #prev { left: 0; }
@@ -653,8 +769,10 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 .cell.prev { border-color: #3d7fb5; }
 .cell.cur { outline: 3px solid #e8b84a; outline-offset: 1px; }
 .cell:hover { filter: brightness(1.15); }
-#metaWarn { display: none; background: #b3261e; color: #fff; border: 0; font-weight: 600; font-size: 14px; padding: 6px 12px; }
-#metaWarn:hover { background: #c8352c; }
+#metaWarn { display: none; background: #3a3320; color: #e8c872; border: 1px solid #6b5a2a; font-size: 13px; padding: 5px 10px; }
+#metaWarn:hover { background: #4a4128; }
+#overlay.info .box { background: #1f1f1f; border-color: #6b5a2a; }
+#overlay.info h2 { color: #e8c872; }
 #overlay { position: fixed; inset: 0; background: rgba(0,0,0,.75); display: none; align-items: center; justify-content: center; z-index: 10; padding: 20px; }
 #overlay .box { background: #2a1414; border: 3px solid #e5484d; border-radius: 16px; max-width: 640px; width: 100%; padding: 28px 32px; box-shadow: 0 20px 60px rgba(0,0,0,.6); }
 #overlay h2 { margin: 0 0 16px; font-size: 26px; color: #ff8a80; line-height: 1.25; }
@@ -675,7 +793,7 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <button id="btnDst">🎯 Zielordner wählen</button>
     <button id="btnJump" disabled>#️⃣ Springe zu …</button>
     <button id="btnGrid" disabled>▦ Übersicht</button>
-    <button id="metaWarn" title="Klicken für Details">⚠️ Metadaten unvollständig</button>
+    <button id="metaWarn" title="Klicken für Details">ℹ️ Datei-Datum nicht übernommen</button>
     <span id="msg"></span>
     <div id="right">
       <div id="prog" title="Klicken, um an diese Stelle zu springen"><div id="bar"><div id="fill"></div></div><span id="pct"></span></div>
@@ -685,11 +803,13 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   <div id="stage">
     <div id="empty">Lade einen Ordner, um loszulegen.<br>
       <span class="hint">Pfeiltasten ← → blättern · Leertaste / Enter wählt aus (nochmal drücken = wieder abwählen) · G springt zu Nummer · Ü öffnet die Übersicht<br>
+      Zoom: Doppelklick oder Mausrad, gezoomt mit der Maus verschieben · 0 = zurück auf ganze Ansicht<br>
       Die Position wird automatisch gemerkt – beim nächsten Laden desselben Ordners geht es dort weiter.</span></div>
     <button class="nav" id="prev" title="Zurück">‹</button>
     <button class="nav" id="next" title="Weiter">›</button>
     <div id="badge">✓ kopiert</div>
     <div id="name"></div>
+    <div id="zoomInfo"></div>
   </div>
   <footer>
     <button id="btnPrev">← Zurück</button>
@@ -716,8 +836,8 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     <h2 id="ovTitle"></h2>
     <ul id="ovList"></ul>
     <p class="note" id="ovHint"></p>
-    <p class="note">Gut zu wissen: Das <b>Aufnahmedatum</b> im Bild selbst (EXIF) ist davon nicht betroffen –
-      es steckt in der Datei und wird immer mitkopiert.</p>
+    <p class="note" id="ovExif">Gut zu wissen: <b>Aufnahmedatum, Kamera, Blende, Belichtung, GPS</b> (EXIF) stecken in der Bilddatei selbst.
+      Jede Kopie wird Byte für Byte mit dem Original verglichen – diese Angaben sind also vollständig erhalten.</p>
     <div class="btns" id="ovBtns"></div>
   </div>
 </div>
@@ -743,7 +863,8 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
 
   // ---- Metadaten-Warnungen
   const PROBLEM_TEXT = {
-    size: 'Die Kopie ist <b>unvollständig</b> – die Dateigröße stimmt nicht mit dem Original überein.',
+    size: 'Die Kopie ist <b>unvollständig</b> – die Dateigröße stimmt nicht mit dem Original überein. Ist der Zielordner voll oder wurde das Laufwerk getrennt?',
+    content: 'Die Kopie ist <b>beschädigt</b> – ihr Inhalt weicht vom Original ab. Ist der Zielordner voll oder wurde das Laufwerk getrennt?',
     mtime: 'Das <b>Änderungsdatum</b> wurde nicht übernommen. Programme, die nach Datei-Datum sortieren, zeigen das Bild dann mit dem heutigen Datum.',
     birth: 'Das <b>Erstellungsdatum</b> wurde nicht übernommen. Im Finder bzw. Explorer steht bei „Erstellt“ dann das heutige Datum.',
     xattr: '<b>Zusätzliche Datei-Infos</b> (z.&nbsp;B. Finder-Tags, Farbmarkierungen, Herkunft) wurden nicht übernommen.',
@@ -751,10 +872,15 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
   };
   const DST_HINT = 'Häufige Ursache: ein USB-Stick oder eine externe Festplatte im Format FAT32/exFAT oder ein Netzlaufwerk. ' +
                    'Ein Ordner auf der eingebauten Festplatte speichert normalerweise alles.';
-  let accepted = new Set();        // für diesen Zielordner bereits bestätigte Probleme
+  // Nur ein beschädigter Inhalt ist ein echtes Problem (dann wären auch die EXIF-Daten betroffen).
+  // Datei-Datum und Finder-Tags sind reine Dateisystem-Infos: dafür nur ein dezenter Hinweis oben.
+  const HARD = new Set(['size', 'content']);
+  let soft = new Set();            // für diesen Zielordner bekannte Dateisystem-Lücken
   let overlayOpen = false;
 
-  function warn(title, codes, hint, buttons) {
+  function warn(title, codes, hint, buttons, info) {
+    $('overlay').classList.toggle('info', !!info);
+    $('ovExif').style.display = codes.some(c => HARD.has(c)) ? 'none' : '';
     $('ovTitle').textContent = title;
     $('ovList').innerHTML = codes.map(c => '<li>' + (PROBLEM_TEXT[c] || c) + '</li>').join('');
     $('ovHint').textContent = hint || '';
@@ -779,32 +905,31 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     });
   }
 
-  function accept(codes) {
-    codes.filter(c => c !== 'size').forEach(c => accepted.add(c));
-    $('metaWarn').style.display = accepted.size ? 'inline-block' : 'none';
+  function noteSoft(codes) {
+    codes.filter(c => !HARD.has(c) && c !== 'birth_os').forEach(c => soft.add(c));
+    $('metaWarn').style.display = soft.size ? 'inline-block' : 'none';
   }
-  $('metaWarn').onclick = () => warn('⚠️ In diesen Zielordner werden nicht alle Metadaten übernommen',
-                                     [...accepted], DST_HINT, [['ok', 'OK', true]]);
+  $('metaWarn').onclick = () => warn('ℹ️ Nur zur Info: Datei-Infos des Finders werden hier nicht übernommen',
+                                     [...soft], DST_HINT, [['ok', 'OK', true]], true);
 
   // Zielordner setzen: vorher mit einer Probekopie prüfen, ob er alle Metadaten speichern kann
   async function setDst(p) {
     say('Prüfe Zielordner …');
     const c = await api('/api/check_dst', { dst: p });
     if (c.error) { say(c.error); return false; }
-    accepted = new Set();
-    accept([]);
-    if (c.problems.length === 1 && c.problems[0] === 'birth_os') {
-      await warn('⚠️ Hinweis: Unter Linux wird das Erstellungsdatum nicht übernommen', c.problems, '', [['ok', 'Verstanden', true]]);
-      accept(c.problems);
-    } else if (c.problems.length) {
-      const choice = await warn('⚠️ Dieser Zielordner kann nicht alle Metadaten speichern', c.problems, DST_HINT,
+    soft = new Set();
+    noteSoft([]);
+    const hard = c.problems.filter(x => HARD.has(x));
+    if (hard.length) {
+      const choice = await warn('⚠️ In diesen Zielordner lässt sich nicht sauber kopieren', hard,
+                                'Die Probekopie war fehlerhaft. Bitte einen anderen Ordner wählen.',
                                 [['other', 'Anderen Zielordner wählen', true], ['keep', 'Trotzdem verwenden']]);
       if (choice === 'other') { say(''); return false; }
-      accept(c.problems);
     }
+    noteSoft(c.problems);
     dstPath = p;
     const n = await markEarlier();
-    say('Ziel: ' + p + (c.problems.length ? '' : ' ✓ Metadaten werden vollständig übernommen') +
+    say('Ziel: ' + p +
         (n ? ` · ${n} Bilder liegen schon dort` : ''));
     savePos();
     refresh();
@@ -870,9 +995,79 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     el.onerror = () => say('Dieses Format kann der Browser nicht anzeigen: ' + it.name);
     stage.insertBefore(el, $('empty'));
     $('name').textContent = it.name;
+    if (!it.video) el.classList.add('zoomable');
+    resetZoom();
+    if (!it.video) {
+      el.onload = () => { if (el.naturalWidth <= el.clientWidth) el.classList.remove('zoomable'); };
+      api('/api/info', { i: idx }).then(r => {
+        if (r.i !== idx || !r.exif || !r.exif.length) return;
+        $('name').innerHTML = '';
+        const ex = document.createElement('div');
+        ex.id = 'exif';
+        ex.textContent = r.exif.join(' · ');
+        $('name').append(ex, it.name);
+      });
+    }
     savePos();
     refresh();
   }
+
+  // ---- Zoom: Mausrad / Doppelklick, gezoomt mit der Maus verschieben
+  let zs = 1, ztx = 0, zty = 0, drag = null;
+  const zImg = () => $('stage').querySelector('img.zoomable');
+  function applyZoom(el) {
+    el = el || zImg();
+    if (!el) return;
+    const on = zs > 1.001;
+    if (!on) { zs = 1; ztx = 0; zty = 0; }
+    el.style.transform = on ? `translate(${ztx}px, ${zty}px) scale(${zs})` : '';
+    el.classList.toggle('zoomed', on);
+    $('stage').classList.toggle('zoom', on);
+    $('zoomInfo').style.display = on ? 'block' : 'none';
+    if (on && el.naturalWidth) $('zoomInfo').textContent = Math.round(zs * el.clientWidth / el.naturalWidth * 100) + ' %  · 0 = zurück';
+  }
+  function resetZoom() {           // Zustand immer zurücksetzen, auch wenn (noch) kein zoombares Bild da ist
+    zs = 1; ztx = 0; zty = 0; drag = null;
+    $('stage').classList.remove('zoom');
+    $('zoomInfo').style.display = 'none';
+    applyZoom();
+  }
+  function zoomAt(el, cx, cy, ns) {
+    ns = Math.min(Math.max(ns, 1), 12);
+    const r = el.getBoundingClientRect();
+    const ox = r.left - ztx, oy = r.top - zty;          // Lage ohne Verschiebung
+    const ux = (cx - ox - ztx) / zs, uy = (cy - oy - zty) / zs;
+    ztx = cx - ox - ux * ns;
+    zty = cy - oy - uy * ns;
+    zs = ns;
+    applyZoom(el);
+  }
+  $('stage').addEventListener('wheel', e => {
+    const el = zImg();
+    if (!el) return;
+    e.preventDefault();
+    zoomAt(el, e.clientX, e.clientY, zs * (e.deltaY < 0 ? 1.25 : 0.8));
+  }, { passive: false });
+  $('stage').addEventListener('dblclick', e => {
+    const el = zImg();
+    if (!el || e.target !== el) return;
+    if (zs > 1.001) resetZoom();
+    else zoomAt(el, e.clientX, e.clientY, Math.max(2, el.naturalWidth / el.clientWidth));  // 100 %
+  });
+  $('stage').addEventListener('mousedown', e => {
+    const el = zImg();
+    if (!el || zs <= 1.001 || e.target !== el) return;
+    e.preventDefault();
+    drag = { x: e.clientX - ztx, y: e.clientY - zty, el };
+    el.classList.add('drag');
+  });
+  addEventListener('mousemove', e => {
+    if (!drag) return;
+    ztx = e.clientX - drag.x;
+    zty = e.clientY - drag.y;
+    applyZoom(drag.el);
+  });
+  addEventListener('mouseup', () => { if (drag) { drag.el.classList.remove('drag'); drag = null; } });
 
   let posTimer = null;
   function savePos() {             // kurz verzögert, damit schnelles Blättern nicht dauernd schreibt
@@ -947,11 +1142,12 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
       }
       it.sel = true;
       refresh();
-      const fresh = r.problems.filter(c => !accepted.has(c));
-      if (fresh.length) {
-        const choice = await warn('⚠️ Achtung: Bei diesem Bild wurden nicht alle Metadaten übernommen', fresh,
-                                  'Datei: ' + r.name + ' · ' + DST_HINT,
-                                  [['undo', 'Kopie wieder löschen'], ['keep', 'Kopie behalten', true]]);
+      noteSoft(r.problems);
+      const hard = r.problems.filter(c => HARD.has(c));
+      if (hard.length) {
+        const choice = await warn('⚠️ Achtung: Die Kopie dieses Bildes ist fehlerhaft', hard,
+                                  'Datei: ' + r.name + ' · Am besten löschen und noch einmal kopieren.',
+                                  [['undo', 'Kopie wieder löschen', true], ['keep', 'Kopie trotzdem behalten']]);
         if (choice === 'undo') {
           await api('/api/undo', { i });
           it.sel = false;
@@ -959,9 +1155,8 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
           refresh();
           return;
         }
-        accept(fresh);
       }
-      say('Kopiert: ' + r.name + (r.problems.length ? ' ⚠️ Metadaten unvollständig' : ''));
+      say('Kopiert: ' + r.name + (hard.length ? ' ⚠️ fehlerhaft' : ''));
     } else {
       await api('/api/undo', { i });
       it.sel = false;
@@ -1076,6 +1271,15 @@ button.primary.on { background: #8a3b3b; border-color: #b04d4d; }
     else if (e.key === 'ArrowRight') { go(1); e.preventDefault(); }
     else if (e.key === ' ' || e.key === 'Enter') { if (!e.repeat) toggle(); e.preventDefault(); }  // gedrückt halten = nur einmal
     else if (e.key === 'g' || e.key === 'G') { jump(); e.preventDefault(); }
+    else if (e.key === '0') { resetZoom(); e.preventDefault(); }
+    else if (e.key === '+' || e.key === '-') {
+      const el = zImg();
+      if (el) {
+        const r = $('stage').getBoundingClientRect();
+        zoomAt(el, r.left + r.width / 2, r.top + r.height / 2, zs * (e.key === '+' ? 1.25 : 0.8));
+      }
+      e.preventDefault();
+    }
   });
 })();
 </script>
